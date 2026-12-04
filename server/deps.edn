@@ -1,9 +1,7 @@
 {:paths ["src"]
  :deps  {org.clojure/clojure {:mvn/version "1.11.3"}
-         ;; TODO(У1): выбрать библиотеки сокетов и JSON, например:
-         ;; http-kit/http-kit      {:mvn/version "2.8.0"}   ; WebSocket
-         ;; org.clojure/data.json  {:mvn/version "2.5.0"}
-         }
+         http-kit/http-kit {:mvn/version "2.8.0"}
+         org.clojure/data.json {:mvn/version "2.5.1"}}
  :aliases
  {:run  {:main-opts ["-m" "snake-arena.main"]}
   :test {:extra-paths ["test"]

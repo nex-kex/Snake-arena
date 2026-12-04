@@ -96,3 +96,45 @@
                (set (map #(count (:connections (:world %))) results)))))
       (finally
         (doseq [worker workers] (future-cancel worker))))))
+
+(deftest connection-lifecycle-does-not-admit-a-player
+  (let [first-id (:connection-id (state/open-connection!))]
+    (is (= "c1" first-id))
+    (is (= {:player-id nil :join-retry-at-ms nil}
+           (get-in (state/snapshot) [:connections first-id])))
+    (is (= (state/initial-world)
+           (assoc (state/snapshot) :connections {} :next-connection-id 1)))
+    (is (empty? (:events (state/close-connection! first-id))))
+    (is (empty? (:connections (state/snapshot))))
+    (is (= "c2" (:connection-id (state/open-connection!))))))
+
+(deftest disconnect-removes-only-owned-data-and-keeps-result
+  (state/open-connection!)
+  (state/open-connection!)
+  (let [result {:completed-at-ms 1000 :ranking [] :winners []}]
+    (state/transact!
+      (fn [world]
+        {:world (-> world
+                    (assoc-in [:connections "c1"] {:player-id "p1" :join-retry-at-ms 5000})
+                    (assoc-in [:connections "c2" :player-id] "p2")
+                    (assoc :players {"p1" {:name "Alice"} "p2" {:name "Bob"}}
+                           :snakes {"p1" {:body [[1 1] [1 2] [1 3]]}}
+                           :entries {"p2" {:stage :spawning}}
+                           :spawn-claims {1 {:player-id "p1"} 2 {:player-id "p2"}}
+                           :food #{[10 10]} :last-result result
+                           :round {:number 3 :phase :playing :deadline-ms 9999}))}))
+    (let [{:keys [world events]} (state/close-connection! "c1")]
+      (is (= [{:type "event" :kind "leave" :player "p1" :reason nil}] events))
+      (is (= #{"c2"} (set (keys (:connections world)))))
+      (is (= #{"p2"} (set (keys (:players world)))))
+      (is (empty? (:snakes world)))
+      (is (= {"p2" {:stage :spawning}} (:entries world)))
+      (is (= {2 {:player-id "p2"}} (:spawn-claims world)))
+      (is (= #{[10 10]} (:food world)))
+      (is (= :playing (get-in world [:round :phase])))
+      (is (= result (:last-result world)))
+      (is (= world (:world (state/close-connection! "c1")))))
+    (let [world (:world (state/close-connection! "c2"))]
+      (is (= {:number 3 :phase :waiting :deadline-ms nil} (:round world)))
+      (is (every? empty? (map world [:connections :players :snakes :entries :spawn-claims])))
+      (is (= result (:last-result world))))))

@@ -1,8 +1,19 @@
 (ns snake-arena.main
-  "Точка входа: запускает сокет-серверы и тик-цикл."
-  (:require [snake-arena.config :as config]))
+  "Точка входа: запуск и корректная остановка обоих транспортов."
+  (:require [snake-arena.net :as net]))
 
 (defn -main [& _args]
-  (println "snake-arena server: TODO")
-  ;; TODO(У1): start-ws-server, start-tcp-server, цикл тика каждые config/tick-ms
-  )
+  (let [server (net/start-server!)
+        stopped (promise)
+        hook (Thread. ^Runnable (fn []
+                                  (try ((:stop! server))
+                                       (finally (deliver stopped true)))))]
+    (.addShutdownHook (Runtime/getRuntime) hook)
+    (println (str "snake-arena server: ws :" (:ws-port server)
+                  ", tcp :" (:tcp-port server)))
+    (try
+      @stopped
+      (finally
+        ((:stop! server))
+        (try (.removeShutdownHook (Runtime/getRuntime) hook)
+             (catch IllegalStateException _))))))
