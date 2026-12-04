@@ -15,7 +15,7 @@
     (with-redefs-fn {#'state/world (ref (state/initial-world))} run-test)))
 
 (defmacro with-server [[binding options] & body]
-  `(let [~binding (net/start-server! (merge {:ws-port 0 :tcp-port 0} ~options))]
+  `(let [~binding (net/start-server! (merge {:ws-port 0 :tcp-port 0 :timer-ms nil} ~options))]
      (try ~@body (finally ((:stop! ~binding))))))
 
 (defn- tcp-client [port]
@@ -255,3 +255,122 @@
       (with-open [rebound (ServerSocket. tcp-port)]
         (is (= tcp-port (.getLocalPort rebound))))
       (is (empty? (:connections (state/snapshot)))))))
+
+(defn- read-admission [read-message player-id]
+  (let [messages (vec (repeatedly 5 read-message))]
+    (is (= ["welcome" "entry_result" "event" "event" "state_update"] (mapv :type messages)))
+    (is (= player-id (:you (first messages))))
+    (is (= "alive" (:status (second messages))))
+    (is (= ["join" "spawn"] (mapv :kind (subvec messages 2 4))))
+    (is (= player-id (get-in (last messages) [:self :player])))
+    (last messages)))
+
+(deftest human-and-bot-join-the-same-round-over-different-transports
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [ws (ws-client (:ws-port server)) tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-ws ws))
+          (check-handshake #(read-tcp tcp))
+          (.join (.sendText ^WebSocket (:socket ws)
+                           (json/write-str {:type "join" :name "Alice" :kind "human"}) true))
+          (let [human-state (read-admission #(read-ws ws) "p1")
+                bot-view (vec (repeatedly 3 #(read-tcp tcp)))]
+            (is (= ["join" "spawn"] (mapv :kind (take 2 bot-view))))
+            (is (= (dissoc human-state :self) (dissoc (last bot-view) :self)))
+            (is (nil? (get-in (last bot-view) [:self :player]))))
+          (reset! clock 2000)
+          (write-tcp! tcp (str (json/write-str {:type "join" :name "SnakeBot" :kind "bot"}) "\n"))
+          (let [bot-state (read-admission #(read-tcp tcp) "p2")
+                human-view (vec (repeatedly 3 #(read-ws ws)))]
+            (is (= 179000 (get-in bot-state [:round :remaining_ms])))
+            (is (= ["human" "bot"] (mapv :kind (:players bot-state))))
+            (is (= 2 (count (:snakes bot-state))))
+            (is (= (dissoc bot-state :self) (dissoc (last human-view) :self))))
+          (write-tcp! tcp (str (json/write-str {:type "join" :name "SnakeBot" :kind "bot"}) "\n"))
+          (is (= "already_alive" (:code (read-tcp tcp))))
+          (is (= "state_update" (:type (read-tcp tcp))))
+          (is (= "state_update" (:type (read-ws ws))))
+          (is (= 2 (count (:players (state/snapshot)))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest rejected-entry-can-retry-after-exact-cooldown
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"Bad1\",\"kind\":\"bot\"}\n")
+          (is (= "invalid_name" (:code (read-tcp tcp))))
+          (let [snapshot (read-tcp tcp)]
+            (is (= {:player nil :join_retry_after_ms 5000} (:self snapshot)))
+            (is (= [] (:players snapshot))))
+          (reset! clock 2000)
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (let [reply (read-tcp tcp)]
+            (is (= "join_cooldown" (:code reply)))
+            (is (= 4000 (:retry_after_ms reply))))
+          (is (= 4000 (get-in (read-tcp tcp) [:self :join_retry_after_ms])))
+          (reset! clock 6000)
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest pending-spawn-times-out-with-error-before-websocket-close
+  (state/transact! (fn [world] {:world (-> world (assoc-in [:config :width] 5)
+                                         (assoc-in [:config :height] 5))}))
+  (let [clock (atom 1000) calendar (atom 1800000000000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms #(deref calendar)}]
+      (let [tcp (tcp-client (:tcp-port server)) ws (ws-client (:ws-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (check-handshake #(read-ws ws))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (dotimes [_ 3] (read-ws ws))
+          (reset! clock 2000)
+          (swap! calendar + 1000)
+          (.join (.sendText ^WebSocket (:socket ws)
+                           "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}" true))
+          (let [messages (vec (repeatedly 4 #(read-ws ws)))]
+            (is (= ["welcome" "entry_result" "event" "state_update"] (mapv :type messages)))
+            (is (= "spawning" (:status (second messages))))
+            (is (= 5000 (:spawn_remaining_ms (second messages)))))
+          (dotimes [_ 2] (read-tcp tcp))
+          (reset! clock 7000)
+          (swap! calendar + 5000)
+          ((:process-time! server))
+          (let [error (read-ws ws)]
+            (is (= "spawn_timeout" (:code error)))
+            (is (true? (:disconnect error))))
+          (is (= 1008 (deref (:closed ws) 3000 ::timeout)))
+          (is (= "leave" (:kind (read-tcp tcp))))
+          (is (= "state_update" (:type (read-tcp tcp))))
+          (is (= #{"p1"} (set (keys (:players (state/snapshot))))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest background-timer-finishes-and-restarts-round-without-moving-snakes
+  (let [clock (atom 1000)]
+    (with-server [server {:timer-ms 5 :monotonic-ms #(deref clock)
+                         :unix-ms #(+ 1800000000000 @clock)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (let [initial (read-admission #(read-tcp tcp) "p1")]
+            (reset! clock 181000)
+            (is (= "round_result" (:type (read-tcp tcp))))
+            (let [intermission (read-tcp tcp)]
+              (is (= {:phase "intermission" :remaining_ms 5000} (:round intermission)))
+              (is (= (:snakes initial) (:snakes intermission)))
+              (is (= 0 (:tick intermission))))
+            (reset! clock 186000)
+            (let [next-round (read-tcp tcp)]
+              (is (= {:phase "playing" :remaining_ms 180000} (:round next-round)))
+              (is (= (:snakes initial) (:snakes next-round)))
+              (is (= 0 (:tick next-round)))))
+          (finally (.close ^Socket (:socket tcp))))))))

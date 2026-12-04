@@ -1,6 +1,7 @@
 (ns snake-arena.state
   "Общее состояние мира в STM. Только здесь живёт ref и dosync."
-  (:require [snake-arena.config :as config]))
+  (:require [snake-arena.config :as config]
+            [snake-arena.admission :as admission]))
 
 (defn initial-world
   "Начальное состояние по docs/state-model.md. Еда появится при старте раунда."
@@ -70,35 +71,26 @@
   []
   (transact! open-connection))
 
-(defn- close-connection [world connection-id]
-  (let [player-id (get-in world [:connections connection-id :player-id])
-        updated (cond-> (update world :connections dissoc connection-id)
-                  player-id
-                  (-> (update :players dissoc player-id)
-                      (update :snakes dissoc player-id)
-                      (update :entries dissoc player-id)
-                      (update :spawn-claims
-                              (fn [claims]
-                                (into {} (remove #(= player-id (:player-id (val %))))
-                                      claims)))))
-        updated (if (and (= :playing (get-in updated [:round :phase]))
-                         (empty? (:players updated)))
-                  (assoc updated :round (assoc (:round updated)
-                                              :phase :waiting :deadline-ms nil))
-                  updated)]
-    {:world updated
-     :connection-id connection-id
-     :events (if player-id
-               [{:type "event" :kind "leave" :player player-id :reason nil}]
-               [])}))
-
 (defn close-connection!
   "Удаляет соединение, участника, змейку, запрос и следы спавна без образования еды.
   Повторное закрытие безопасно. Отправка событий выполняется вне STM."
   [connection-id]
-  (transact! close-connection connection-id))
+  (transact! admission/disconnect connection-id))
 
-;; TODO(У1): (defn join-player! [id name kind] (dosync ...))
-;; TODO(У1): (defn leave-player! [id] (dosync ...))
+(defn join-player!
+  "Атомарный вход через join. now-ms — монотонное время, unix-ms — календарное."
+  [connection-id message now-ms unix-ms]
+  (transact! admission/join-player connection-id message false now-ms unix-ms))
+
+(defn respawn-player!
+  "Повторный вход под прежней идентичностью и с теми же проверками, что join."
+  [connection-id now-ms unix-ms]
+  (transact! admission/join-player connection-id nil true now-ms unix-ms))
+
+(defn process-time!
+  "Фазы и ожидание спавна без движения; часы читаются вызывающей стороной."
+  [now-ms unix-ms]
+  (transact! admission/advance-time now-ms unix-ms))
+
 ;; TODO(У1): (defn apply-command! [id command] (dosync ...))
 ;; TODO(У1): (defn advance-world! [] (dosync ...))
