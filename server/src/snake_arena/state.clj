@@ -1,6 +1,8 @@
 (ns snake-arena.state
   "Общее состояние мира в STM. Только здесь живёт ref и dosync."
-  (:require [snake-arena.config :as config]))
+  (:require [snake-arena.config :as config]
+            [snake-arena.admission :as admission]
+            [snake-arena.commands :as commands]))
 
 (defn initial-world
   "Начальное состояние по docs/state-model.md. Еда появится при старте раунда."
@@ -57,7 +59,43 @@
       (ref-set world (:world result))
       result)))
 
-;; TODO(У1): (defn join-player! [id name kind] (dosync ...))
-;; TODO(У1): (defn leave-player! [id] (dosync ...))
-;; TODO(У1): (defn apply-command! [id command] (dosync ...))
+(defn- open-connection [world]
+  (let [id (str "c" (:next-connection-id world))]
+    {:world (-> world
+                (update :next-connection-id inc)
+                (assoc-in [:connections id]
+                          {:player-id nil :join-retry-at-ms nil}))
+     :connection-id id}))
+
+(defn open-connection!
+  "Регистрирует только транспорт, без допуска игрока и запуска раунда."
+  []
+  (transact! open-connection))
+
+(defn close-connection!
+  "Удаляет соединение, участника, змейку, запрос и следы спавна без образования еды.
+  Повторное закрытие безопасно. Отправка событий выполняется вне STM."
+  [connection-id]
+  (transact! admission/disconnect connection-id))
+
+(defn join-player!
+  "Атомарный вход через join. now-ms — монотонное время, unix-ms — календарное."
+  [connection-id message now-ms unix-ms]
+  (transact! admission/join-player connection-id message false now-ms unix-ms))
+
+(defn respawn-player!
+  "Повторный вход под прежней идентичностью и с теми же проверками, что join."
+  [connection-id now-ms unix-ms]
+  (transact! admission/join-player connection-id nil true now-ms unix-ms))
+
+(defn process-time!
+  "Фазы и ожидание спавна без движения; часы читаются вызывающей стороной."
+  [now-ms unix-ms]
+  (transact! admission/advance-time now-ms unix-ms))
+
+(defn apply-command!
+  "Обработка command и добавление поворота — одна STM-транзакция."
+  [connection-id message now-ms unix-ms]
+  (transact! commands/apply-command connection-id message now-ms unix-ms))
+
 ;; TODO(У1): (defn advance-world! [] (dosync ...))

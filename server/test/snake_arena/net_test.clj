@@ -1,0 +1,441 @@
+(ns snake-arena.net-test
+  (:require [clojure.data.json :as json]
+            [clojure.test :refer [deftest is use-fixtures]]
+            [snake-arena.net :as net]
+            [snake-arena.state :as state])
+  (:import [java.io BufferedReader InputStreamReader OutputStreamWriter]
+           [java.net Socket ServerSocket URI]
+           [java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers WebSocket WebSocket$Listener]
+           [java.nio ByteBuffer]
+           [java.nio.charset StandardCharsets]
+           [java.util.concurrent LinkedBlockingQueue TimeUnit]))
+
+(use-fixtures :each
+  (fn [run-test]
+    (with-redefs-fn {#'state/world (ref (state/initial-world))} run-test)))
+
+(defmacro with-server [[binding options] & body]
+  `(let [~binding (net/start-server! (merge {:ws-port 0 :tcp-port 0 :timer-ms nil} ~options))]
+     (try ~@body (finally ((:stop! ~binding))))))
+
+(defn- tcp-client [port]
+  (let [socket (doto (Socket. "127.0.0.1" (int port)) (.setSoTimeout 3000))]
+    {:socket socket
+     :reader (BufferedReader. (InputStreamReader. (.getInputStream socket) StandardCharsets/UTF_8))
+     :writer (OutputStreamWriter. (.getOutputStream socket) StandardCharsets/UTF_8)}))
+
+(defn- write-tcp! [client text]
+  (doto ^OutputStreamWriter (:writer client) (.write ^String text) (.flush)))
+
+(defn- read-tcp [client]
+  (when-let [line (.readLine ^BufferedReader (:reader client))]
+    (json/read-str line :key-fn keyword)))
+
+(defn- ws-client [port]
+  (let [messages (LinkedBlockingQueue.)
+        closed (promise)
+        buffer (StringBuilder.)
+        listener (reify WebSocket$Listener
+                   (onOpen [_ ws] (.request ws 1))
+                   (onText [_ ws data last?]
+                     (.append buffer ^CharSequence data)
+                     (when last?
+                       (.offer messages (str buffer))
+                       (.setLength buffer 0))
+                     (.request ws 1)
+                     nil)
+                   (onClose [_ _ code _] (deliver closed code) nil)
+                   (onError [_ _ error] (deliver closed error)))
+        socket (-> (HttpClient/newHttpClient) .newWebSocketBuilder
+                   (.buildAsync (URI. (str "ws://127.0.0.1:" port "/")) listener)
+                   (.get 3 TimeUnit/SECONDS))]
+    {:socket socket :messages messages :closed closed}))
+
+(defn- read-ws [client]
+  (if-let [text (.poll ^LinkedBlockingQueue (:messages client) 3 TimeUnit/SECONDS)]
+    (json/read-str text :key-fn keyword)
+    (throw (ex-info "WebSocket message timed out" {}))))
+
+(defn- await-connections [n]
+  (let [deadline (+ (System/nanoTime) 3000000000)]
+    (loop []
+      (cond
+        (= n (count (:connections (state/snapshot)))) true
+        (> (System/nanoTime) deadline) false
+        :else (do (Thread/sleep 5) (recur))))))
+
+(defn- check-handshake [read-message]
+  (let [hello (read-message) state (read-message)]
+    (is (= "hello" (:type hello)))
+    (is (= 1 (:protocol_version hello)))
+    (is (= 150 (get-in hello [:config :tick_ms])))
+    (is (= "state_update" (:type state)))
+    (is (= {:phase "waiting" :remaining_ms nil} (:round state)))
+    (is (= {:player nil :join_retry_after_ms 0} (:self state)))
+    (is (= [] (:food state)))
+    (is (= [] (:players state)))))
+
+(deftest validates-json-and-envelope
+  (doseq [text ["" "{" "{broken}" "{}{}" "null garbage"]]
+    (is (= {:error "bad_json"} (net/decode-message text)) text))
+  (doseq [text ["[]" "null" "12" "true" "{}" "{\"type\":1}"
+               "{\"type\":\"command\"}" "{\"type\":\"command\",\"text\":1}"
+               "{\"type\":\"command\",\"text\":\"help\",\"reason\":null}"]]
+    (is (= {:error "bad_message"} (net/decode-message text)) text))
+  (is (= {:error "bad_message"} (net/decode-message (byte-array 2))))
+  (is (= {:error "unknown_type"} (net/decode-message "{\"type\":\"other\"}")))
+  (is (= {:message {:type "join" :name "SnakeBot" :kind "bot" :extra 1}}
+         (net/decode-message "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\",\"extra\":1} \t"))))
+
+(deftest tcp-framing-json-errors-and-reconnect
+  (let [received (LinkedBlockingQueue.)]
+    (with-server [server {:on-message (fn [id message] (.offer received [id message]))}]
+      (let [client (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp client))
+          ;; Запрос разбит на записи, несколько следующих строк — в одной записи.
+          (write-tcp! client "{\"type\":\"com")
+          (is (nil? (.poll received 50 TimeUnit/MILLISECONDS)))
+          (write-tcp! client "mand\",\"text\":\"иди вверх\"}\n{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\r\n")
+          (is (= ["c1" {:type "command" :text "иди вверх"}]
+                 (.poll received 3 TimeUnit/SECONDS)))
+          (is (= ["c1" {:type "join" :name "SnakeBot" :kind "bot"}]
+                 (.poll received 3 TimeUnit/SECONDS)))
+          (doseq [[text code] [["\n" "bad_json"] ["{}{}\n" "bad_json"]
+                               ["[]\n" "bad_message"] ["{\"type\":\"xyz\"}\n" "unknown_type"]
+                               ["{\"type\":\"command\",\"text\":false}\n" "bad_message"]]]
+            (write-tcp! client text)
+            (let [reply (read-tcp client)]
+              (is (= {:type "error" :code code :message code :retry_after_ms 0 :disconnect false}
+                     reply))))
+          (is (= 1 (count (:connections (state/snapshot)))))
+          (is (empty? (:players (state/snapshot))))
+          (write-tcp! client "{\"type\":\"leave\"}\n")
+          (is (nil? (read-tcp client)))
+          (is (await-connections 0))
+          (finally (.close ^Socket (:socket client)))))
+      (let [client (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp client))
+          (is (= #{"c2"} (set (keys (:connections (state/snapshot))))))
+          ;; EOF с незавершённой строкой не передаёт команду обработчику.
+          (write-tcp! client "{\"type\":\"command\",\"text\":\"help\"}")
+          (.shutdownOutput ^Socket (:socket client))
+          (is (nil? (read-tcp client)))
+          (is (nil? (.poll received 50 TimeUnit/MILLISECONDS)))
+          (is (await-connections 0))
+          (finally (.close ^Socket (:socket client))))))))
+
+(deftest websocket-text-fragments-binary-and-normal-leave
+  (let [received (LinkedBlockingQueue.)]
+    (with-server [server {:on-message (fn [id message] (.offer received [id message]))}]
+      (let [client (ws-client (:ws-port server))
+            ^WebSocket ws (:socket client)]
+        (try
+          (check-handshake #(read-ws client))
+          (.join (.sendText ws "{\"type\":\"command\"," false))
+          (.join (.sendText ws "\"text\":\"поверни налево\"}" true))
+          (is (= ["c1" {:type "command" :text "поверни налево"}]
+                 (.poll received 3 TimeUnit/SECONDS)))
+          (.join (.sendText ws "{" true))
+          (is (= "bad_json" (:code (read-ws client))))
+          (.join (.sendBinary ws (ByteBuffer/wrap (.getBytes "{}" StandardCharsets/UTF_8)) true))
+          (is (= "bad_message" (:code (read-ws client))))
+          (.join (.sendText ws "{\"type\":\"command\",\"text\":\"help\"}" true))
+          (is (= ["c1" {:type "command" :text "help"}]
+                 (.poll received 3 TimeUnit/SECONDS)))
+          (.join (.sendText ws "{\"type\":\"leave\"}" true))
+          (is (= 1000 (deref (:closed client) 3000 ::timeout)))
+          (is (await-connections 0))
+          (finally (.abort ws)))))))
+
+(deftest shutdown-cleans-both-transports-and-releases-ports
+  (let [server (net/start-server! {:ws-port 0 :tcp-port 0})
+        tcp (tcp-client (:tcp-port server))
+        ws (ws-client (:ws-port server))]
+    (try
+      (check-handshake #(read-tcp tcp))
+      (check-handshake #(read-ws ws))
+      (is (await-connections 2))
+      ((:send! server) "c1" {:type "test" :value "UTF-8: змейка"})
+      (is (= "UTF-8: змейка" (:value (read-tcp tcp))))
+      ((:stop! server))
+      ((:stop! server))
+      (is (await-connections 0))
+      (is (nil? (read-tcp tcp)))
+      (is (= 1000 (deref (:closed ws) 3000 ::timeout)))
+      (with-open [tcp-port (ServerSocket. (:tcp-port server))
+                  ws-port (ServerSocket. (:ws-port server))]
+        (is (pos? (.getLocalPort tcp-port)))
+        (is (pos? (.getLocalPort ws-port))))
+      (finally
+        ((:stop! server))
+        (.close ^Socket (:socket tcp))
+        (.abort ^WebSocket (:socket ws))))))
+
+(deftest websocket-rejects-http-and-other-paths
+  (with-server [server {}]
+    (let [client (HttpClient/newHttpClient)]
+      (doseq [[path expected] [["/" 426] ["/api" 404]]]
+        (let [request (-> (HttpRequest/newBuilder
+                            (URI. (str "http://127.0.0.1:" (:ws-port server) path))) .GET .build)
+              response (.send client request (HttpResponse$BodyHandlers/ofString))]
+          (is (= expected (.statusCode response)))))
+      (is (empty? (:connections (state/snapshot)))))))
+
+(deftest abrupt-disconnect-cleans-player-and-publishes-to-other-transport
+  (with-server [server {}]
+    (let [tcp (tcp-client (:tcp-port server))
+          ws (ws-client (:ws-port server))
+          last-result {:completed-at-ms 1000 :ranking [] :winners []}]
+      (try
+        (check-handshake #(read-tcp tcp))
+        (check-handshake #(read-ws ws))
+        ;; Только фикстура мира: сам join относится к следующему этапу.
+        (state/transact!
+          (fn [world]
+            {:world (-> world
+                        (assoc-in [:connections "c1" :player-id] "p1")
+                        (assoc :next-player-id 2 :next-entry-order 2
+                               :players {"p1" {:name "SnakeBot" :kind :bot :score 2 :has-spawned? true}}
+                               :snakes {"p1" {:body [[2 0] [1 0] [0 0]] :dir :right :queue [] :growth 0}}
+                               :spawn-claims {1 {:player-id "p1" :received-second 1}}
+                               :food #{[10 10]} :last-result last-result
+                               :round {:number 1 :phase :playing
+                                       :deadline-ms (+ (quot (System/nanoTime) 1000000) 180000)}))}))
+        (.close ^Socket (:socket tcp))
+        (is (= {:type "event" :kind "leave" :player "p1" :reason nil} (read-ws ws)))
+        (let [message (read-ws ws)]
+          (is (= "state_update" (:type message)))
+          (is (= {:phase "waiting" :remaining_ms nil} (:round message)))
+          (is (= [] (:players message) (:snakes message))))
+        (is (await-connections 1))
+        (is (every? empty? (map (state/snapshot) [:players :snakes :entries :spawn-claims])))
+        (is (= #{[10 10]} (:food (state/snapshot))))
+        (is (= last-result (:last-result (state/snapshot))))
+        (.abort ^WebSocket (:socket ws))
+        (is (await-connections 0))
+        (finally
+          (.close ^Socket (:socket tcp))
+          (.abort ^WebSocket (:socket ws)))))))
+
+(deftest both-transports-share-a-serial-handler-and-preserve-stream-order
+  (let [received (LinkedBlockingQueue.) active (atom 0) peak (atom 0)]
+    (with-server [server {:on-message (fn [id message]
+                                       (swap! peak max (swap! active inc))
+                                       (try
+                                         (Thread/sleep 1)
+                                         (.offer received [id (:n message)])
+                                         (finally (swap! active dec))))}]
+      (let [tcp (tcp-client (:tcp-port server))
+            ws (ws-client (:ws-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (check-handshake #(read-ws ws))
+          (write-tcp! tcp (apply str (for [n (range 20)]
+                                      (str (json/write-str {:type "command" :text "help" :n n}) "\n"))))
+          (doseq [n (range 20)]
+            (.join (.sendText ^WebSocket (:socket ws)
+                             (json/write-str {:type "command" :text "help" :n n}) true)))
+          (let [messages (repeatedly 40 #(.poll received 3 TimeUnit/SECONDS))
+                by-connection (group-by first messages)]
+            (is (= 1 @peak))
+            (is (= #{"c1" "c2"} (set (keys by-connection))))
+            (doseq [id ["c1" "c2"]]
+              (is (= (range 20) (map second (get by-connection id))))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest failed-start-releases-already-started-tcp-listener
+  (with-open [busy-ws (ServerSocket. 0)]
+    (let [tcp-port (with-open [available (ServerSocket. 0)] (.getLocalPort available))]
+      (is (thrown? java.net.BindException
+                   (net/start-server! {:ws-port (.getLocalPort busy-ws) :tcp-port tcp-port})))
+      (with-open [rebound (ServerSocket. tcp-port)]
+        (is (= tcp-port (.getLocalPort rebound))))
+      (is (empty? (:connections (state/snapshot)))))))
+
+(defn- read-admission [read-message player-id]
+  (let [messages (vec (repeatedly 5 read-message))]
+    (is (= ["welcome" "entry_result" "event" "event" "state_update"] (mapv :type messages)))
+    (is (= player-id (:you (first messages))))
+    (is (= "alive" (:status (second messages))))
+    (is (= ["join" "spawn"] (mapv :kind (subvec messages 2 4))))
+    (is (= player-id (get-in (last messages) [:self :player])))
+    (last messages)))
+
+(deftest human-and-bot-join-the-same-round-over-different-transports
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [ws (ws-client (:ws-port server)) tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-ws ws))
+          (check-handshake #(read-tcp tcp))
+          (.join (.sendText ^WebSocket (:socket ws)
+                           (json/write-str {:type "join" :name "Alice" :kind "human"}) true))
+          (let [human-state (read-admission #(read-ws ws) "p1")
+                bot-view (vec (repeatedly 3 #(read-tcp tcp)))]
+            (is (= ["join" "spawn"] (mapv :kind (take 2 bot-view))))
+            (is (= (dissoc human-state :self) (dissoc (last bot-view) :self)))
+            (is (nil? (get-in (last bot-view) [:self :player]))))
+          (reset! clock 2000)
+          (write-tcp! tcp (str (json/write-str {:type "join" :name "SnakeBot" :kind "bot"}) "\n"))
+          (let [bot-state (read-admission #(read-tcp tcp) "p2")
+                human-view (vec (repeatedly 3 #(read-ws ws)))]
+            (is (= 179000 (get-in bot-state [:round :remaining_ms])))
+            (is (= ["human" "bot"] (mapv :kind (:players bot-state))))
+            (is (= 2 (count (:snakes bot-state))))
+            (is (= (dissoc bot-state :self) (dissoc (last human-view) :self))))
+          (write-tcp! tcp (str (json/write-str {:type "join" :name "SnakeBot" :kind "bot"}) "\n"))
+          (is (= "already_alive" (:code (read-tcp tcp))))
+          (is (= "state_update" (:type (read-tcp tcp))))
+          (is (= "state_update" (:type (read-ws ws))))
+          (is (= 2 (count (:players (state/snapshot)))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest rejected-entry-can-retry-after-exact-cooldown
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"Bad1\",\"kind\":\"bot\"}\n")
+          (is (= "invalid_name" (:code (read-tcp tcp))))
+          (let [snapshot (read-tcp tcp)]
+            (is (= {:player nil :join_retry_after_ms 5000} (:self snapshot)))
+            (is (= [] (:players snapshot))))
+          (reset! clock 2000)
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (let [reply (read-tcp tcp)]
+            (is (= "join_cooldown" (:code reply)))
+            (is (= 4000 (:retry_after_ms reply))))
+          (is (= 4000 (get-in (read-tcp tcp) [:self :join_retry_after_ms])))
+          (reset! clock 6000)
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest pending-spawn-times-out-with-error-before-websocket-close
+  (state/transact! (fn [world] {:world (-> world (assoc-in [:config :width] 5)
+                                         (assoc-in [:config :height] 5))}))
+  (let [clock (atom 1000) calendar (atom 1800000000000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms #(deref calendar)}]
+      (let [tcp (tcp-client (:tcp-port server)) ws (ws-client (:ws-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (check-handshake #(read-ws ws))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (dotimes [_ 3] (read-ws ws))
+          (reset! clock 2000)
+          (swap! calendar + 1000)
+          (.join (.sendText ^WebSocket (:socket ws)
+                           "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}" true))
+          (let [messages (vec (repeatedly 4 #(read-ws ws)))]
+            (is (= ["welcome" "entry_result" "event" "state_update"] (mapv :type messages)))
+            (is (= "spawning" (:status (second messages))))
+            (is (= 5000 (:spawn_remaining_ms (second messages)))))
+          (dotimes [_ 2] (read-tcp tcp))
+          (reset! clock 7000)
+          (swap! calendar + 5000)
+          ((:process-time! server))
+          (let [error (read-ws ws)]
+            (is (= "spawn_timeout" (:code error)))
+            (is (true? (:disconnect error))))
+          (is (= 1008 (deref (:closed ws) 3000 ::timeout)))
+          (is (= "leave" (:kind (read-tcp tcp))))
+          (is (= "state_update" (:type (read-tcp tcp))))
+          (is (= #{"p1"} (set (keys (:players (state/snapshot))))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest background-timer-finishes-and-restarts-round-without-moving-snakes
+  (let [clock (atom 1000)]
+    (with-server [server {:timer-ms 5 :monotonic-ms #(deref clock)
+                         :unix-ms #(+ 1800000000000 @clock)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (let [initial (read-admission #(read-tcp tcp) "p1")]
+            (reset! clock 181000)
+            (is (= "round_result" (:type (read-tcp tcp))))
+            (let [intermission (read-tcp tcp)]
+              (is (= {:phase "intermission" :remaining_ms 5000} (:round intermission)))
+              (is (= (:snakes initial) (:snakes intermission)))
+              (is (= 0 (:tick intermission))))
+            (reset! clock 186000)
+            (let [next-round (read-tcp tcp)]
+              (is (= {:phase "playing" :remaining_ms 180000} (:round next-round)))
+              (is (= (:snakes initial) (:snakes next-round)))
+              (is (= 0 (:tick next-round)))))
+          (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest commands-from-human-and-bot-queue-turns-without-ack-or-broadcast-loop
+  (with-server [server {:monotonic-ms (constantly 1000) :unix-ms (constantly 1800000000000)}]
+    (let [ws (ws-client (:ws-port server)) tcp (tcp-client (:tcp-port server))]
+      (try
+        (check-handshake #(read-ws ws))
+        (check-handshake #(read-tcp tcp))
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+        (read-admission #(read-ws ws) "p1")
+        (dotimes [_ 3] (read-tcp tcp))
+        (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+        (read-admission #(read-tcp tcp) "p2")
+        (dotimes [_ 3] (read-ws ws))
+        (let [before (state/snapshot)]
+          (doseq [text ["  TURN\t LEFT " "поверни налево" "turn left" "help"]]
+            (write-tcp! tcp (str (json/write-str {:type "command" :text text
+                                                 :reason "bot: choose a safe neighbor"}) "\n")))
+          ;; help — барьер на том же соединении: ни один поворот не породил ACK/снимок.
+          (is (= "help" (:type (read-tcp tcp))))
+          (doseq [text ["go up" "go down" "иди влево" "go down" "помощь"]]
+            (.join (.sendText ^WebSocket (:socket ws)
+                             (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws ws))))
+          (is (= [:up :left] (get-in (state/snapshot) [:snakes "p1" :queue])))
+          (is (= [:up :left] (get-in (state/snapshot) [:snakes "p2" :queue])))
+          (is (= before (-> (state/snapshot)
+                            (assoc-in [:snakes "p1" :queue] [])
+                            (assoc-in [:snakes "p2" :queue] [])))))
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"command\",\"text\":\"go north\"}" true))
+        (is (= "unknown_command" (:code (read-ws ws))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"scores\"}\n")
+        (is (= "scores" (:type (read-tcp tcp))))
+        ;; Ответы scores и unknown_command не ушли второму клиенту.
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"command\",\"text\":\"players\"}" true))
+        (let [reply (read-ws ws)]
+          (is (= "players" (:type reply)))
+          (is (= ["alive" "alive"] (mapv :status (:players reply)))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"go up\",\"reason\":false}\n")
+        (is (= "bad_message" (:code (read-tcp tcp))))
+        (is (= 0 (:tick (state/snapshot))))
+        (finally
+          (.close ^Socket (:socket tcp))
+          (.abort ^WebSocket (:socket ws)))))))
+
+(deftest commands-before-admission-and-during-cooldown
+  (with-server [server {:monotonic-ms (constantly 1000) :unix-ms (constantly 1800000000000)}]
+    (let [tcp (tcp-client (:tcp-port server))]
+      (try
+        (check-handshake #(read-tcp tcp))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"go up\"}\n")
+        (is (= "not_joined" (:code (read-tcp tcp))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"кто играет\"}\n")
+        (is (= {:type "players" :players []} (read-tcp tcp)))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\" ВОЗРОДИТЬСЯ \"}\n")
+        (let [error (read-tcp tcp)]
+          (is (= "not_joined" (:code error)))
+          (is (= 5000 (:retry_after_ms error))))
+        (is (= 5000 (get-in (read-tcp tcp) [:self :join_retry_after_ms])))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"HELP\"}\n")
+        (is (= "help" (:type (read-tcp tcp))))
+        (is (= 6000 (get-in (state/snapshot) [:connections "c1" :join-retry-at-ms])))
+        (finally (.close ^Socket (:socket tcp)))))))
