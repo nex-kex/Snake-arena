@@ -154,11 +154,12 @@
                     (deref stopped 3000 false)))}))
 
 (defn start-server!
-  "Запускает транспорты, обработку join/command и таймер фаз/спавна (без движения).
+  "Запускает транспорты, обработку join/command и игровой цикл.
   Все изменения и отправки сериализованы одним gate вне STM.
   :on-message заменяет игровую обработку (для тестов/интеграции).
-  :timer-ms nil отключает фоновую проверку; :process-time! позволяет вызвать её
-  явно. Источники :monotonic-ms и :unix-ms читаются до входа в транзакцию."
+  :timer-ms nil отключает фоновый цикл. :process-time! проверяет только сроки,
+  :run-tick! дополнительно исполняет один наступивший тик. Период берётся из мира.
+  Источники :monotonic-ms и :unix-ms читаются до входа в транзакцию."
   ([] (start-server! {}))
   ([{:keys [ws-port tcp-port on-message timer-ms monotonic-ms unix-ms]
      :or {ws-port config/ws-port tcp-port config/tcp-port timer-ms 25
@@ -167,8 +168,17 @@
    (let [gate (Object.)
          transports (atom {})
          stopped? (atom false)
-         last-publish (atom (monotonic-ms))]
-     (letfn [(send! [id message]
+         last-publish (atom (monotonic-ms))
+         next-tick (atom nil)]
+     (letfn [(align-tick! [world]
+               (let [{:keys [number phase deadline-ms]} (:round world)]
+                 (if (= phase :playing)
+                   (when (not= number (:round @next-tick))
+                     (reset! next-tick
+                             {:round number :at (+ (- deadline-ms (get-in world [:config :round-ms]))
+                                                   (get-in world [:config :tick-ms]))}))
+                   (reset! next-tick nil))))
+             (send! [id message]
                (when-let [transport (get @transports id)]
                  (try
                    (let [sent? ((:send! transport) (json/write-str message))]
@@ -176,6 +186,7 @@
                      sent?)
                    (catch Exception _ ((:close! transport)) false))))
              (publish! [world events now unix]
+               (align-tick! world)
                (reset! last-publish now)
                (let [order {"join" 0 "spawn" 1 "respawn" 1 "death" 2 "leave" 3}
                      events (sort-by (juxt :player #(order (:kind %))) events)]
@@ -184,6 +195,7 @@
                    (doseq [event events] (send! id event))
                    (send! id (broadcast/world->state-update world id now unix)))))
              (dispatch-result! [out now unix]
+               (align-tick! (:world out))
                ;; Дескриптор ещё существует после удаления логических данных:
                ;; терминальная ошибка должна уйти до закрытия транспорта.
                (doseq [message (:round-results out) id (sort (keys @transports))]
@@ -205,12 +217,28 @@
                          countdown? (or (contains? #{:waiting :intermission}
                                                     (get-in world [:round :phase]))
                                         (seq (:entries world)))]
+                     (align-tick! world)
                      ;; Очистка служебных следов спавна не меняет снимок протокола.
                      (when (or (not= (dissoc before :spawn-claims) (dissoc world :spawn-claims))
                                (seq (:messages out))
-                               (and countdown? (>= (- now @last-publish) 1000)))
+                               (and countdown? (>= (- now @last-publish) (get-in world [:config :tick-ms]))))
                        (dispatch-result! out now unix))
                      out))))
+             (run-tick! []
+               (locking gate
+                 (when-not @stopped?
+                   ;; Срок фазы важнее уже наступившего игрового шага.
+                   (process-time!)
+                   (let [now (monotonic-ms) unix (unix-ms)]
+                     (when (and @next-tick (>= now (:at @next-tick)))
+                       (let [out (state/advance-world! now unix)]
+                         (when (:stepped? out)
+                           ;; После задержки цикла выполняется один шаг без серии
+                           ;; мгновенных движений за пропущенное время.
+                           (reset! next-tick {:round (get-in out [:world :round :number])
+                                              :at (+ now (get-in out [:world :config :tick-ms]))}))
+                         (dispatch-result! out now unix)
+                         out))))))
              (close! [id]
                (locking gate
                  (when (and (not on-message) (not @stopped?)) (process-time!))
@@ -270,12 +298,14 @@
                              (newThread [_ task]
                                (doto (Thread. task "snake-arena-phase-timer") (.setDaemon true))))))]
              (when timer
-               (.scheduleWithFixedDelay timer
-                                        ^Runnable (fn [] (try (process-time!) (catch Exception e (log-error e))))
-                                        (long timer-ms) (long timer-ms) TimeUnit/MILLISECONDS))
+               (let [period (long (min timer-ms (get-in (state/snapshot) [:config :tick-ms])))]
+                 (.scheduleAtFixedRate timer
+                                       ^Runnable (fn [] (try (run-tick!) (catch Exception e (log-error e))))
+                                       period period TimeUnit/MILLISECONDS)))
              {:ws-port (:port ws) :tcp-port (:port tcp)
               :send! (fn [id message] (locking gate (send! id message)))
               :process-time! process-time!
+              :run-tick! run-tick!
               :stop! (fn []
                        (when timer (.shutdownNow timer))
                        (locking gate
