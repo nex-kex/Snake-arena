@@ -132,10 +132,7 @@
       rules/replenish-food))
 
 (defn- ranking [world unix-ms]
-  (let [players (sort-by (fn [[id p]] [(- (:score p)) id]) (:players world))
-        rows (mapv (fn [[id p]]
-                     {:player id :name (:name p) :score (:score p)
-                      :rank (inc (count (filter #(> (:score (val %)) (:score p)) players)))}) players)
+  (let [rows (:ranking (broadcast/scores world))
         best (:score (first rows))]
     {:completed-at-ms unix-ms :ranking rows
      :winners (mapv :player (filter #(= best (:score %)) rows))}))

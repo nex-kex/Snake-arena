@@ -1,6 +1,7 @@
 (ns snake-arena.rules
   "Чистые функции правил игры. Никаких ref/IO. См. docs/game-rules.md"
-  (:require [clojure.set :as set]))
+  (:require [clojure.set :as set]
+            [snake-arena.config :as config]))
 
 (defn occupied-cells [world]
   (into #{} (mapcat :body) (vals (:snakes world))))
@@ -35,8 +36,33 @@
   (get {[0 -1] :up [0 1] :down [-1 0] :left [1 0] :right}
        [(- hx nx) (- hy ny)]))
 
-;; TODO(У1): (defn opposite? [d1 d2])
-;; TODO(У1): (defn enqueue-turn [snake dir])     ; очередь до 2, без разворота на 180°
+(def ^:private opposites {:up :down :down :up :left :right :right :left})
+
+(defn opposite? [d1 d2]
+  (and (contains? opposites d1) (= (opposites d1) d2)))
+
+(defn relative-direction
+  "Поворот на 90° от базового абсолютного направления."
+  [base side]
+  (get-in {:up {:left :left :right :right}
+           :right {:left :up :right :down}
+           :down {:left :right :right :left}
+           :left {:left :down :right :up}}
+          [base side]))
+
+(defn enqueue-turn
+  "Добавляет абсолютное направление относительно конца очереди (или курса).
+  Повтор, разворот и переполнение не изменяют змейку. Курс и тело не меняются."
+  ([snake direction] (enqueue-turn snake direction config/max-queued-turns))
+  ([snake direction limit]
+   (let [base (or (peek (:queue snake)) (:dir snake))]
+     (if (and (contains? opposites direction)
+              (< (count (:queue snake)) limit)
+              (not= base direction)
+              (not (opposite? base direction)))
+       (update snake :queue conj direction)
+       snake))))
+
 ;; TODO(У1): (defn next-head [head dir])
 ;; TODO(У1): (defn move-snake [snake ate?])
 ;; TODO(У1): (defn detect-collisions [world])    ; стены, тела, лоб в лоб

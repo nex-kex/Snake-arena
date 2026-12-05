@@ -154,7 +154,7 @@
                     (deref stopped 3000 false)))}))
 
 (defn start-server!
-  "Запускает транспорты, обработку join/respawn и таймер фаз/спавна (без движения).
+  "Запускает транспорты, обработку join/command и таймер фаз/спавна (без движения).
   Все изменения и отправки сериализованы одним gate вне STM.
   :on-message заменяет игровую обработку (для тестов/интеграции).
   :timer-ms nil отключает фоновую проверку; :process-time! позволяет вызвать её
@@ -193,7 +193,8 @@
                  (when-let [transport (get @transports id)]
                    (swap! transports dissoc id)
                    (try ((:close! transport) 1008) (catch Exception _))))
-               (publish! (:world out) (:events out) now unix))
+               (when (not= false (:publish? out))
+                 (publish! (:world out) (:events out) now unix)))
              (process-time! []
                (locking gate
                  (when-not @stopped?
@@ -254,12 +255,9 @@
                          (= "join" (:type message))
                          (let [now (monotonic-ms) unix (unix-ms)]
                            (dispatch-result! (state/join-player! id message now unix) now unix))
-                         (and (= "command" (:type message))
-                              (contains? #{"respawn" "возродиться"}
-                                         (-> (:text message) str/trim str/lower-case)))
+                         (= "command" (:type message))
                          (let [now (monotonic-ms) unix (unix-ms)]
-                           (dispatch-result! (state/respawn-player! id now unix) now unix))
-                         ;; Остальные команды будут добавлены на этапе парсера/поворотов.
+                           (dispatch-result! (state/apply-command! id message now unix) now unix))
                          :else (process-time!)))
                      (catch Exception e (log-error e) (close! id))))))]
        (let [callbacks {:open! open! :receive! receive! :close! close!}

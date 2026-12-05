@@ -18,6 +18,17 @@
 (defn- remaining [deadline now-ms]
   (when deadline (max 0 (- deadline now-ms))))
 
+(defn scores
+  "Текущий счёт и рейтинг: очки по убыванию, ID лексикографически; места 1,1,3."
+  [world]
+  (let [players (sort-by (fn [[id player]] [(- (:score player)) id]) (:players world))]
+    {:type "scores"
+     :scores (into {} (map (fn [[id player]] [id (:score player)])) players)
+     :ranking (mapv (fn [[id player]]
+                      {:player id :name (:name player) :score (:score player)
+                       :rank (inc (count (filter #(> (:score (val %)) (:score player)) players)))})
+                    players)}))
+
 (defn world->state-update
   "Персональный полный снимок из одного мира и фиксированных часов.
   Внутренние ID соединений, сроки, очереди, рост и номер раунда не публикуются."

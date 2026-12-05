@@ -26,3 +26,13 @@
     (is (not-any? food (rules/occupied-cells world)))
     (is (contains? food [4 4]))
     (is (= food (:food (rules/replenish-food (assoc world :food food)))))))
+
+(deftest direction-pairs-and-relative-turns
+  (let [opposites {:up :down :right :left :down :up :left :right}]
+    (doseq [a [:up :right :down :left] b [:up :right :down :left]]
+      (is (= (= b (opposites a)) (rules/opposite? a b)))))
+  (is (false? (rules/opposite? nil nil)))
+  (doseq [[base left right] [[:up :left :right] [:right :up :down]
+                            [:down :right :left] [:left :down :up]]]
+    (is (= left (rules/relative-direction base :left)))
+    (is (= right (rules/relative-direction base :right)))))

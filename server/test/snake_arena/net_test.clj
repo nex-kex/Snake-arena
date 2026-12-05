@@ -374,3 +374,68 @@
               (is (= (:snakes initial) (:snakes next-round)))
               (is (= 0 (:tick next-round)))))
           (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest commands-from-human-and-bot-queue-turns-without-ack-or-broadcast-loop
+  (with-server [server {:monotonic-ms (constantly 1000) :unix-ms (constantly 1800000000000)}]
+    (let [ws (ws-client (:ws-port server)) tcp (tcp-client (:tcp-port server))]
+      (try
+        (check-handshake #(read-ws ws))
+        (check-handshake #(read-tcp tcp))
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+        (read-admission #(read-ws ws) "p1")
+        (dotimes [_ 3] (read-tcp tcp))
+        (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+        (read-admission #(read-tcp tcp) "p2")
+        (dotimes [_ 3] (read-ws ws))
+        (let [before (state/snapshot)]
+          (doseq [text ["  TURN\t LEFT " "поверни налево" "turn left" "help"]]
+            (write-tcp! tcp (str (json/write-str {:type "command" :text text
+                                                 :reason "bot: choose a safe neighbor"}) "\n")))
+          ;; help — барьер на том же соединении: ни один поворот не породил ACK/снимок.
+          (is (= "help" (:type (read-tcp tcp))))
+          (doseq [text ["go up" "go down" "иди влево" "go down" "помощь"]]
+            (.join (.sendText ^WebSocket (:socket ws)
+                             (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws ws))))
+          (is (= [:up :left] (get-in (state/snapshot) [:snakes "p1" :queue])))
+          (is (= [:up :left] (get-in (state/snapshot) [:snakes "p2" :queue])))
+          (is (= before (-> (state/snapshot)
+                            (assoc-in [:snakes "p1" :queue] [])
+                            (assoc-in [:snakes "p2" :queue] [])))))
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"command\",\"text\":\"go north\"}" true))
+        (is (= "unknown_command" (:code (read-ws ws))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"scores\"}\n")
+        (is (= "scores" (:type (read-tcp tcp))))
+        ;; Ответы scores и unknown_command не ушли второму клиенту.
+        (.join (.sendText ^WebSocket (:socket ws)
+                         "{\"type\":\"command\",\"text\":\"players\"}" true))
+        (let [reply (read-ws ws)]
+          (is (= "players" (:type reply)))
+          (is (= ["alive" "alive"] (mapv :status (:players reply)))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"go up\",\"reason\":false}\n")
+        (is (= "bad_message" (:code (read-tcp tcp))))
+        (is (= 0 (:tick (state/snapshot))))
+        (finally
+          (.close ^Socket (:socket tcp))
+          (.abort ^WebSocket (:socket ws)))))))
+
+(deftest commands-before-admission-and-during-cooldown
+  (with-server [server {:monotonic-ms (constantly 1000) :unix-ms (constantly 1800000000000)}]
+    (let [tcp (tcp-client (:tcp-port server))]
+      (try
+        (check-handshake #(read-tcp tcp))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"go up\"}\n")
+        (is (= "not_joined" (:code (read-tcp tcp))))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"кто играет\"}\n")
+        (is (= {:type "players" :players []} (read-tcp tcp)))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\" ВОЗРОДИТЬСЯ \"}\n")
+        (let [error (read-tcp tcp)]
+          (is (= "not_joined" (:code error)))
+          (is (= 5000 (:retry_after_ms error))))
+        (is (= 5000 (get-in (read-tcp tcp) [:self :join_retry_after_ms])))
+        (write-tcp! tcp "{\"type\":\"command\",\"text\":\"HELP\"}\n")
+        (is (= "help" (:type (read-tcp tcp))))
+        (is (= 6000 (get-in (state/snapshot) [:connections "c1" :join-retry-at-ms])))
+        (finally (.close ^Socket (:socket tcp)))))))

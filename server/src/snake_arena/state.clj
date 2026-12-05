@@ -1,7 +1,8 @@
 (ns snake-arena.state
   "Общее состояние мира в STM. Только здесь живёт ref и dosync."
   (:require [snake-arena.config :as config]
-            [snake-arena.admission :as admission]))
+            [snake-arena.admission :as admission]
+            [snake-arena.commands :as commands]))
 
 (defn initial-world
   "Начальное состояние по docs/state-model.md. Еда появится при старте раунда."
@@ -92,5 +93,9 @@
   [now-ms unix-ms]
   (transact! admission/advance-time now-ms unix-ms))
 
-;; TODO(У1): (defn apply-command! [id command] (dosync ...))
+(defn apply-command!
+  "Обработка command и добавление поворота — одна STM-транзакция."
+  [connection-id message now-ms unix-ms]
+  (transact! commands/apply-command connection-id message now-ms unix-ms))
+
 ;; TODO(У1): (defn advance-world! [] (dosync ...))
