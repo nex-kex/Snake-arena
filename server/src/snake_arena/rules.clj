@@ -63,6 +63,45 @@
        (update snake :queue conj direction)
        snake))))
 
-;; TODO(У1): (defn next-head [head dir])
-;; TODO(У1): (defn move-snake [snake ate?])
-;; TODO(У1): (defn detect-collisions [world])    ; стены, тела, лоб в лоб
+(defn next-head [[x y] direction]
+  (let [[dx dy] (get {:up [0 -1] :down [0 1] :left [-1 0] :right [1 0]} direction)]
+    [(+ x dx) (+ y dy)]))
+
+(defn in-bounds? [world [x y]]
+  (and (<= 0 x) (< x (get-in world [:config :width]))
+       (<= 0 y) (< y (get-in world [:config :height]))))
+
+(defn move-snake
+  "Один поворот и один шаг. Геометрия учитывает еду в следующей клетке;
+  начисление очков выполняется только после определения выживших."
+  [snake food]
+  (let [direction (or (first (:queue snake)) (:dir snake))
+        head (next-head (first (:body snake)) direction)
+        growth (+ (:growth snake) (if (contains? food head) 1 0))]
+    (assoc snake
+           :dir direction
+           :queue (if (seq (:queue snake)) (subvec (:queue snake) 1) [])
+           :body (into [head] (if (pos? growth) (:body snake) (pop (:body snake))))
+           :growth (max 0 (dec growth)))))
+
+(defn detect-collisions
+  "Причины смерти по приоритету v1; все головы уже сдвинуты одновременно.
+  Тела погибающих также участвуют в проверке. Освобождённые хвосты уже удалены."
+  [world previous moved]
+  (let [heads (frequencies (map (comp first :body val) moved))]
+    (into {}
+          (keep
+            (fn [[id snake]]
+              (let [head (first (:body snake))
+                    others (dissoc moved id)
+                    reason (cond
+                             (not (in-bounds? world head)) "wall"
+                             (> (get heads head 0) 1) "head_to_head"
+                             (some (fn [[other-id other]]
+                                     (and (= head (first (:body (get previous other-id))))
+                                          (= (first (:body other)) (first (:body (get previous id))))))
+                                   others) "head_swap"
+                             (some #{head} (rest (:body snake))) "self_body"
+                             (some (fn [[_ other]] (some #{head} (rest (:body other)))) others) "other_body")]
+                (when reason [id reason]))))
+          moved)))

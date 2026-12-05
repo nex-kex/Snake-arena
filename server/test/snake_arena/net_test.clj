@@ -64,16 +64,18 @@
         (> (System/nanoTime) deadline) false
         :else (do (Thread/sleep 5) (recur))))))
 
-(defn- check-handshake [read-message]
+(defn- check-handshake
+  ([read-message] (check-handshake read-message 150))
+  ([read-message expected-tick-ms]
   (let [hello (read-message) state (read-message)]
     (is (= "hello" (:type hello)))
     (is (= 1 (:protocol_version hello)))
-    (is (= 150 (get-in hello [:config :tick_ms])))
+    (is (= expected-tick-ms (get-in hello [:config :tick_ms])))
     (is (= "state_update" (:type state)))
     (is (= {:phase "waiting" :remaining_ms nil} (:round state)))
     (is (= {:player nil :join_retry_after_ms 0} (:self state)))
     (is (= [] (:food state)))
-    (is (= [] (:players state)))))
+    (is (= [] (:players state))))))
 
 (deftest validates-json-and-envelope
   (doseq [text ["" "{" "{broken}" "{}{}" "null garbage"]]
@@ -439,3 +441,236 @@
         (is (= "help" (:type (read-tcp tcp))))
         (is (= 6000 (get-in (state/snapshot) [:connections "c1" :join-retry-at-ms])))
         (finally (.close ^Socket (:socket tcp)))))))
+
+(deftest game-ticks-share-snapshots-and-respect-round-boundaries
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [ws (ws-client (:ws-port server)) tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-ws ws))
+          (check-handshake #(read-tcp tcp))
+          (.join (.sendText ^WebSocket (:socket ws)
+                           "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+          (read-admission #(read-ws ws) "p1")
+          (dotimes [_ 3] (read-tcp tcp))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp tcp) "p2")
+          (dotimes [_ 3] (read-ws ws))
+          (doseq [text ["go up" "go left" "help"]]
+            (.join (.sendText ^WebSocket (:socket ws) (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws ws))))
+          (reset! clock 1149)
+          (is (nil? ((:run-tick! server))))
+          (is (= 0 (:tick (state/snapshot))))
+          (reset! clock 1150)
+          (is (true? (:stepped? ((:run-tick! server)))))
+          (let [human (read-ws ws) bot (read-tcp tcp)]
+            (is (= 1 (:tick human) (:tick bot)))
+            (is (= (dissoc human :self) (dissoc bot :self)))
+            (is (= "p1" (get-in human [:self :player])))
+            (is (= "p2" (get-in bot [:self :player])))
+            (is (= [3 1] (get-in human [:snakes 0 :body 0])))
+            (is (= "up" (get-in human [:snakes 0 :dir])))
+            (is (= #{:id :name :body :dir :alive} (set (keys (first (:snakes human))))))
+            (is (every? true? (map :alive (:snakes human)))))
+          (is (nil? ((:run-tick! server))) "Повторная проверка не исполняет второй тик")
+          (reset! clock 1300)
+          ((:run-tick! server))
+          (let [a (read-ws ws) b (read-tcp tcp)]
+            (is (= 2 (:tick a) (:tick b)))
+            (is (= [2 1] (get-in a [:snakes 0 :body 0])))
+            (is (= "left" (get-in a [:snakes 0 :dir]))))
+          ;; Совпадение срока раунда и следующего тика: сначала round_result.
+          (state/transact! #(hash-map :world (assoc-in % [:round :deadline-ms] 1450)))
+          (reset! clock 1450)
+          ((:run-tick! server))
+          (doseq [read-message [#(read-ws ws) #(read-tcp tcp)]]
+            (is (= "round_result" (:type (read-message))))
+            (let [message (read-message)]
+              (is (= {:phase "intermission" :remaining_ms 5000} (:round message)))
+              (is (= 2 (:tick message)))
+              (is (= [2 1] (get-in message [:snakes 0 :body 0])))))
+          (reset! clock 1600)
+          ((:run-tick! server))
+          (is (= 2 (:tick (read-ws ws)) (:tick (read-tcp tcp))))
+          (reset! clock 6450)
+          ((:run-tick! server))
+          (is (= 2 (:tick (read-ws ws)) (:tick (read-tcp tcp))))
+          (reset! clock 6599)
+          (is (nil? ((:run-tick! server))))
+          (reset! clock 6600)
+          ((:run-tick! server))
+          (is (= 3 (:tick (read-ws ws)) (:tick (read-tcp tcp))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest configured-period-and-background-loop-drive-real-movement
+  (state/transact! #(hash-map :world (assoc-in % [:config :tick-ms] 50)))
+  (with-server [server {:timer-ms 5}]
+    (let [tcp (tcp-client (:tcp-port server))]
+      (try
+        (check-handshake #(read-tcp tcp) 50)
+        (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+        (read-admission #(read-tcp tcp) "p1")
+        (doseq [n [1 2 3]]
+          (let [message (read-tcp tcp)]
+            (is (= "state_update" (:type message)))
+            (is (= n (:tick message)))
+            (is (= [(+ 3 n) 2] (get-in message [:snakes 0 :body 0])))))
+        (finally (.close ^Socket (:socket tcp)))))))
+
+(deftest configured-period-has-no-early-duplicate-or-burst-ticks
+  (state/transact! #(hash-map :world (assoc-in % [:config :tick-ms] 30)))
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp) 30)
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (reset! clock 1029)
+          (is (nil? ((:run-tick! server))))
+          (reset! clock 1030)
+          ((:run-tick! server))
+          (is (= 1 (:tick (read-tcp tcp))))
+          (is (nil? ((:run-tick! server))))
+          (reset! clock 5000)
+          ((:run-tick! server))
+          (is (= 2 (:tick (read-tcp tcp))))
+          (is (nil? ((:run-tick! server))))
+          (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest death-event-precedes-dead-snapshot-and-respawn-keeps-identity
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [tcp (tcp-client (:tcp-port server)) ws (ws-client (:ws-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (check-handshake #(read-ws ws))
+          (write-tcp! tcp "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp tcp) "p1")
+          (dotimes [_ 3] (read-ws ws))
+          (state/transact!
+            (fn [world]
+              {:world (-> world
+                          (assoc-in [:snakes "p1"] {:body [[39 5] [38 5] [37 5]]
+                                                    :dir :right :queue [] :growth 0})
+                          (assoc-in [:players "p1" :score] 7))}))
+          (reset! clock 1150)
+          ((:run-tick! server))
+          (doseq [read-message [#(read-tcp tcp) #(read-ws ws)]]
+            (is (= {:type "event" :kind "death" :player "p1" :reason "wall"} (read-message)))
+            (let [message (read-message)]
+              (is (= "dead" (get-in message [:players 0 :status])))
+              (is (= [] (:snakes message)))
+              (is (= 7 (get-in message [:scores :p1])))
+              (is (= 1 (:tick message)))
+              (is (every? (fn [[x y]] (and (<= 0 x 39) (<= 0 y 29))) (:food message)))))
+          (write-tcp! tcp "{\"type\":\"command\",\"text\":\"respawn\"}\n")
+          (is (= "entry_result" (:type (read-tcp tcp))))
+          (is (= "respawn" (:kind (read-tcp tcp)) (:kind (read-ws ws))))
+          (let [message (read-tcp tcp)]
+            (is (= "p1" (get-in message [:self :player])))
+            (is (= 0 (get-in message [:scores :p1])))
+            (is (= 1 (:tick message))))
+          (is (= "state_update" (:type (read-ws ws))))
+          (finally
+            (.close ^Socket (:socket tcp))
+            (.abort ^WebSocket (:socket ws))))))))
+
+(deftest waiting-countdown-updates-every-configured-tick-without-game-steps
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [tcp (tcp-client (:tcp-port server))]
+        (try
+          (check-handshake #(read-tcp tcp))
+          (reset! clock 1149)
+          ((:process-time! server))
+          (write-tcp! tcp "{\"type\":\"command\",\"text\":\"help\"}\n")
+          (is (= "help" (:type (read-tcp tcp))))
+          (reset! clock 1150)
+          ((:process-time! server))
+          (let [message (read-tcp tcp)]
+            (is (= "state_update" (:type message)))
+            (is (= 0 (:tick message)))
+            (is (= {:phase "waiting" :remaining_ms nil} (:round message))))
+          (is (= 0 (:tick (state/snapshot))))
+          (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest full-session-late-join-control-leave-and-reconnect
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [bot (tcp-client (:tcp-port server)) human (atom nil) returned (atom nil)]
+        (try
+          (check-handshake #(read-tcp bot))
+          (write-tcp! bot "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp bot) "p1")
+          (doseq [[now n] [[1150 1] [1300 2]]]
+            (reset! clock now)
+            ((:run-tick! server))
+            (is (= n (:tick (read-tcp bot)))))
+          ;; Позднее подключение сразу получает актуальный мир без истории.
+          (reset! human (ws-client (:ws-port server)))
+          (is (= "hello" (:type (read-ws @human))))
+          (let [message (read-ws @human)]
+            (is (= 2 (:tick message)))
+            (is (= {:phase "playing" :remaining_ms 179700} (:round message)))
+            (is (= [5 2] (get-in message [:snakes 0 :body 0])))
+            (is (= {:player nil :join_retry_after_ms 0} (:self message))))
+          (.join (.sendText ^WebSocket (:socket @human)
+                           "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+          (let [self (read-admission #(read-ws @human) "p2")
+                observed (vec (repeatedly 3 #(read-tcp bot)))]
+            (is (= ["join" "spawn" "state_update"] (mapv #(or (:kind %) (:type %)) observed)))
+            (is (= (dissoc self :self) (dissoc (last observed) :self)))
+            (is (= 179700 (get-in self [:round :remaining_ms]))))
+          (doseq [text ["go up" "go right" "help"]]
+            (.join (.sendText ^WebSocket (:socket @human) (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws @human))))
+          (write-tcp! bot "{\"type\":\"command\",\"text\":\"go up\",\"reason\":\"safe neighbor\"}\n{\"type\":\"command\",\"text\":\"help\"}\n")
+          (is (= "help" (:type (read-tcp bot))))
+          (doseq [[now n head direction] [[1450 3 [3 4] "up"] [1600 4 [4 4] "right"]]]
+            (reset! clock now)
+            ((:run-tick! server))
+            (let [a (read-ws @human) b (read-tcp bot)]
+              (is (= n (:tick a) (:tick b)))
+              (is (= (dissoc a :self) (dissoc b :self)))
+              (is (= head (get-in a [:snakes 1 :body 0])))
+              (is (= direction (get-in a [:snakes 1 :dir])))))
+          (.join (.sendText ^WebSocket (:socket @human) "{\"type\":\"leave\"}" true))
+          (is (= 1000 (deref (:closed @human) 3000 ::timeout)))
+          (is (= {:type "event" :kind "leave" :player "p2" :reason nil} (read-tcp bot)))
+          (let [message (read-tcp bot)]
+            (is (= ["p1"] (mapv :id (:players message)) (mapv :id (:snakes message))))
+            (is (= 4 (:tick message))))
+          ;; Имя освобождено; новое соединение не наследует ID и состояние p2.
+          (reset! returned (ws-client (:ws-port server)))
+          (is (= "hello" (:type (read-ws @returned))))
+          (let [message (read-ws @returned)]
+            (is (= 4 (:tick message)))
+            (is (nil? (get-in message [:self :player])))
+            (is (= ["p1"] (mapv :id (:players message)))))
+          (.join (.sendText ^WebSocket (:socket @returned)
+                           "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+          (let [message (read-admission #(read-ws @returned) "p3")]
+            (is (= ["p1" "p3"] (mapv :id (:players message)))))
+          (dotimes [_ 3] (read-tcp bot))
+          (write-tcp! bot "{\"type\":\"command\",\"text\":\"turn right\"}\n{\"type\":\"command\",\"text\":\"help\"}\n")
+          (is (= "help" (:type (read-tcp bot))))
+          (doseq [text ["go down" "help"]]
+            (.join (.sendText ^WebSocket (:socket @returned) (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws @returned))))
+          (reset! clock 1750)
+          ((:run-tick! server))
+          (let [a (read-ws @returned) b (read-tcp bot)]
+            (is (= 5 (:tick a) (:tick b)))
+            (is (= (dissoc a :self) (dissoc b :self)))
+            (is (= "p3" (get-in a [:self :player])))
+            (is (= "p1" (get-in b [:self :player])))
+            (is (= [[6 0] [3 3]] (mapv #(first (:body %)) (:snakes a))))
+            (is (every? #(= #{:id :name :body :dir :alive} (set (keys %))) (:snakes a))))
+          (finally
+            (.close ^Socket (:socket bot))
+            (doseq [client [@human @returned]]
+              (when client (.abort ^WebSocket (:socket client))))))))))

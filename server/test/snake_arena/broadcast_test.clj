@@ -49,3 +49,35 @@
           players (:players (broadcast/world->state-update intermission "c1" 1000 1000))]
       (is (= ["ready" "alive"] (mapv :status players)))
       (is (every? :ready players)))))
+
+(deftest batch-has-one-common-state-and-only-personalizes-self
+  (let [world (-> (state/initial-world)
+                  (assoc :tick 12 :round {:number 4 :phase :playing :deadline-ms 2000}
+                         :connections {"c2" {:player-id "p2" :join-retry-at-ms 900}
+                                       "c10" {:player-id nil :join-retry-at-ms 1200}
+                                       "c1" {:player-id "p1" :join-retry-at-ms 1300}}
+                         :players {"p1" {:name "Alice" :kind :human :score 4 :has-spawned? true}
+                                   "p2" {:name "SnakeBot" :kind :bot :score 0 :has-spawned? false}}
+                         :snakes {"p1" {:body [[5 5] [4 5] [3 5]] :dir :right :queue [:up] :growth 2}}
+                         :entries {"p2" {:stage :spawning :deadline-ms 1600}}
+                         :food #{[9 9] [1 2]}))
+        batch (broadcast/state-updates world 1000 1800000000000)
+        messages (mapv :message batch)]
+    (is (= ["c1" "c10" "c2"] (mapv :to batch)))
+    (is (apply = (map #(dissoc % :self) messages)))
+    (is (= [{:player "p1" :join_retry_after_ms 300}
+            {:player nil :join_retry_after_ms 200}
+            {:player "p2" :join_retry_after_ms 0}] (mapv :self messages)))
+    (is (= ["alive" "spawning"] (mapv :status (:players (first messages)))))
+    (is (= [[1 2] [9 9]] (:food (first messages))))
+    (is (= #{:type :server_time_ms :tick :round :players :snakes :food :scores :self :last_result}
+           (set (keys (first messages)))))
+    (is (= #{:id :name :body :dir :alive} (set (keys (first (:snakes (first messages)))))))
+    (doseq [{:keys [to message]} batch]
+      (is (= message (broadcast/world->state-update world to 1000 1800000000000))))
+    (let [later (broadcast/state-updates (-> world (assoc :tick 13)
+                                             (assoc-in [:players "p1" :score] 10)) 1100 1800000000100)]
+      (is (= 12 (:tick (first messages))))
+      (is (= 4 (get-in (first messages) [:scores "p1"])))
+      (is (= 13 (get-in later [0 :message :tick])))))
+  (is (= [] (broadcast/state-updates (state/initial-world) 1000 1800000000000))))

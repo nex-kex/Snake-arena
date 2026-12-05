@@ -7,7 +7,9 @@
 (defn- result [world]
   {:world world :messages [] :events [] :round-results [] :close []})
 
-(defn- combine [before after]
+(defn combine
+  "Объединяет эффекты последовательных чистых переходов, сохраняя последний мир."
+  [before after]
   (-> after
       (assoc :phase-expired? (or (:phase-expired? before) (:phase-expired? after)))
       (update :messages #(into (:messages before) %))
