@@ -168,6 +168,7 @@
    (let [gate (Object.)
          transports (atom {})
          stopped? (atom false)
+         failed-transports (atom #{})
          last-publish (atom (monotonic-ms))
          next-tick (atom nil)]
      (letfn [(align-tick! [world]
@@ -178,22 +179,33 @@
                              {:round number :at (+ (- deadline-ms (get-in world [:config :round-ms]))
                                                    (get-in world [:config :tick-ms]))}))
                    (reset! next-tick nil))))
+             (fail-send! [id transport]
+               (swap! failed-transports conj id)
+               (try ((:close! transport)) (catch Exception _))
+               false)
              (send! [id message]
                (when-let [transport (get @transports id)]
                  (try
                    (let [sent? ((:send! transport) (json/write-str message))]
-                     (when-not sent? ((:close! transport)))
-                     sent?)
-                   (catch Exception _ ((:close! transport)) false))))
+                     (if sent? true (fail-send! id transport)))
+                   (catch Exception _ (fail-send! id transport)))))
+             (drain-failures! []
+               ;; Удаление и новый снимок идут только после текущего пакета:
+               ;; иначе более старый снимок мог бы обогнать leave/новый мир.
+               (let [failed @failed-transports]
+                 (reset! failed-transports #{})
+                 (doseq [id (sort failed)] (close! id))))
              (publish! [world events now unix]
                (align-tick! world)
                (reset! last-publish now)
                (let [order {"join" 0 "spawn" 1 "respawn" 1 "death" 2 "leave" 3}
-                     events (sort-by (juxt :player #(order (:kind %))) events)]
-                 (doseq [id (sort (keys (:connections world)))
+                     events (sort-by (juxt :player #(order (:kind %))) events)
+                     updates (broadcast/state-updates world now unix)]
+                 (doseq [{id :to message :message} updates
                          :when (contains? @transports id)]
                    (doseq [event events] (send! id event))
-                   (send! id (broadcast/world->state-update world id now unix)))))
+                   (send! id message)))
+               (drain-failures!))
              (dispatch-result! [out now unix]
                (align-tick! (:world out))
                ;; Дескриптор ещё существует после удаления логических данных:
@@ -206,7 +218,8 @@
                    (swap! transports dissoc id)
                    (try ((:close! transport) 1008) (catch Exception _))))
                (when (not= false (:publish? out))
-                 (publish! (:world out) (:events out) now unix)))
+                 (publish! (:world out) (:events out) now unix))
+               (drain-failures!))
              (process-time! []
                (locking gate
                  (when-not @stopped?
@@ -261,6 +274,7 @@
                        (send! connection-id
                               (broadcast/world->state-update world connection-id
                                                              (monotonic-ms) (unix-ms)))
+                       (drain-failures!)
                        connection-id)))))
              (receive! [id data]
                (locking gate
@@ -276,7 +290,8 @@
                                                     [:connections id :join-retry-at-ms])]
                                (send! id {:type "error" :code error :message error
                                           :retry_after_ms (if deadline (max 0 (- deadline (monotonic-ms))) 0)
-                                          :disconnect false}))))
+                                          :disconnect false})))
+                           (drain-failures!))
                          (= "leave" (:type message))
                          (do (when-not on-message (process-time!)) (close! id))
                          on-message (on-message id message)
@@ -303,7 +318,9 @@
                                        ^Runnable (fn [] (try (run-tick!) (catch Exception e (log-error e))))
                                        period period TimeUnit/MILLISECONDS)))
              {:ws-port (:port ws) :tcp-port (:port tcp)
-              :send! (fn [id message] (locking gate (send! id message)))
+              :send! (fn [id message]
+                       (locking gate
+                         (let [sent? (send! id message)] (drain-failures!) sent?)))
               :process-time! process-time!
               :run-tick! run-tick!
               :stop! (fn []

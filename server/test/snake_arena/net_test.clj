@@ -597,3 +597,80 @@
             (is (= {:phase "waiting" :remaining_ms nil} (:round message))))
           (is (= 0 (:tick (state/snapshot))))
           (finally (.close ^Socket (:socket tcp))))))))
+
+(deftest full-session-late-join-control-leave-and-reconnect
+  (let [clock (atom 1000)]
+    (with-server [server {:monotonic-ms #(deref clock) :unix-ms (constantly 1800000000000)}]
+      (let [bot (tcp-client (:tcp-port server)) human (atom nil) returned (atom nil)]
+        (try
+          (check-handshake #(read-tcp bot))
+          (write-tcp! bot "{\"type\":\"join\",\"name\":\"SnakeBot\",\"kind\":\"bot\"}\n")
+          (read-admission #(read-tcp bot) "p1")
+          (doseq [[now n] [[1150 1] [1300 2]]]
+            (reset! clock now)
+            ((:run-tick! server))
+            (is (= n (:tick (read-tcp bot)))))
+          ;; Позднее подключение сразу получает актуальный мир без истории.
+          (reset! human (ws-client (:ws-port server)))
+          (is (= "hello" (:type (read-ws @human))))
+          (let [message (read-ws @human)]
+            (is (= 2 (:tick message)))
+            (is (= {:phase "playing" :remaining_ms 179700} (:round message)))
+            (is (= [5 2] (get-in message [:snakes 0 :body 0])))
+            (is (= {:player nil :join_retry_after_ms 0} (:self message))))
+          (.join (.sendText ^WebSocket (:socket @human)
+                           "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+          (let [self (read-admission #(read-ws @human) "p2")
+                observed (vec (repeatedly 3 #(read-tcp bot)))]
+            (is (= ["join" "spawn" "state_update"] (mapv #(or (:kind %) (:type %)) observed)))
+            (is (= (dissoc self :self) (dissoc (last observed) :self)))
+            (is (= 179700 (get-in self [:round :remaining_ms]))))
+          (doseq [text ["go up" "go right" "help"]]
+            (.join (.sendText ^WebSocket (:socket @human) (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws @human))))
+          (write-tcp! bot "{\"type\":\"command\",\"text\":\"go up\",\"reason\":\"safe neighbor\"}\n{\"type\":\"command\",\"text\":\"help\"}\n")
+          (is (= "help" (:type (read-tcp bot))))
+          (doseq [[now n head direction] [[1450 3 [3 4] "up"] [1600 4 [4 4] "right"]]]
+            (reset! clock now)
+            ((:run-tick! server))
+            (let [a (read-ws @human) b (read-tcp bot)]
+              (is (= n (:tick a) (:tick b)))
+              (is (= (dissoc a :self) (dissoc b :self)))
+              (is (= head (get-in a [:snakes 1 :body 0])))
+              (is (= direction (get-in a [:snakes 1 :dir])))))
+          (.join (.sendText ^WebSocket (:socket @human) "{\"type\":\"leave\"}" true))
+          (is (= 1000 (deref (:closed @human) 3000 ::timeout)))
+          (is (= {:type "event" :kind "leave" :player "p2" :reason nil} (read-tcp bot)))
+          (let [message (read-tcp bot)]
+            (is (= ["p1"] (mapv :id (:players message)) (mapv :id (:snakes message))))
+            (is (= 4 (:tick message))))
+          ;; Имя освобождено; новое соединение не наследует ID и состояние p2.
+          (reset! returned (ws-client (:ws-port server)))
+          (is (= "hello" (:type (read-ws @returned))))
+          (let [message (read-ws @returned)]
+            (is (= 4 (:tick message)))
+            (is (nil? (get-in message [:self :player])))
+            (is (= ["p1"] (mapv :id (:players message)))))
+          (.join (.sendText ^WebSocket (:socket @returned)
+                           "{\"type\":\"join\",\"name\":\"Alice\",\"kind\":\"human\"}" true))
+          (let [message (read-admission #(read-ws @returned) "p3")]
+            (is (= ["p1" "p3"] (mapv :id (:players message)))))
+          (dotimes [_ 3] (read-tcp bot))
+          (write-tcp! bot "{\"type\":\"command\",\"text\":\"turn right\"}\n{\"type\":\"command\",\"text\":\"help\"}\n")
+          (is (= "help" (:type (read-tcp bot))))
+          (doseq [text ["go down" "help"]]
+            (.join (.sendText ^WebSocket (:socket @returned) (json/write-str {:type "command" :text text}) true)))
+          (is (= "help" (:type (read-ws @returned))))
+          (reset! clock 1750)
+          ((:run-tick! server))
+          (let [a (read-ws @returned) b (read-tcp bot)]
+            (is (= 5 (:tick a) (:tick b)))
+            (is (= (dissoc a :self) (dissoc b :self)))
+            (is (= "p3" (get-in a [:self :player])))
+            (is (= "p1" (get-in b [:self :player])))
+            (is (= [[6 0] [3 3]] (mapv #(first (:body %)) (:snakes a))))
+            (is (every? #(= #{:id :name :body :dir :alive} (set (keys %))) (:snakes a))))
+          (finally
+            (.close ^Socket (:socket bot))
+            (doseq [client [@human @returned]]
+              (when client (.abort ^WebSocket (:socket client))))))))))
