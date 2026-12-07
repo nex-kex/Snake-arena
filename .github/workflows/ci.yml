@@ -22,5 +22,5 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y swi-prolog
-      - run: apt-get install -y swi-prolog-nox swi-prolog-core-packages
+      - run: sudo apt-get install -y swi-prolog-nox swi-prolog-core-packages
       - run: cd bot && swipl -g run_tests -t halt test/all.pl
