@@ -8,8 +8,8 @@
 % Никаких игровых команд вне playing или без подтверждённой живой змейки.
 choose_command(_World, none) :-
     ( \+ world:phase(playing)
-    ; \+ world:me(Id)
-    ; \+ world:snake(Id, _, true)
+    ; \+ world:me(_)
+    ; \+ world:snake(_, _, true)
     ), !.
 
 choose_command(_World, command(Text, Reason)) :-

@@ -94,3 +94,69 @@ test(reject_score_player_id_mismatch) :-
 :- begin_tests(world).
 
 test(hello_stores_config_and_board_size, [setup(reset_world), cleanup(reset_world)]) :-
+    sample_config_json(ConfigJson),
+    format(string(Json), '{"type":"hello","protocol_version":1,"config":~s}', [ConfigJson]),
+    parse_message(Json, Hello),
+    update_world(Hello),
+    config(Config), get_dict(max_players, Config, 7),
+    size(40, 30).
+
+test(update_and_query_full_snapshot, [setup(reset_world), cleanup(reset_world)]) :-
+    sample_config_json(ConfigJson),
+    format(string(HelloJson), '{"type":"hello","protocol_version":1,"config":~s}', [ConfigJson]),
+    parse_message(HelloJson, Hello), update_world(Hello),
+    update_world(welcome(1, p1, 40, 30)),
+    sample_state(Json), parse_message(Json, Term), update_world(Term),
+    me(p1), size(40,30),
+    server_time_ms(1800000000000), tick(12), phase(playing),
+    round_remaining_ms(168000), join_retry_after(0), last_result(none),
+    player_info(p1, 'Alice', human, alive, false, none),
+    player_status(p1, alive), score(p1,2),
+    snake(p1,right,true), body(p1,0,5,5), body(p1,1,4,5),
+    food(10,10), food(20,20).
+
+test(snapshot_replaces_old_facts, [setup(reset_world), cleanup(reset_world)]) :-
+    sample_state(Json1), parse_message(Json1, State1), update_world(State1),
+    parse_message('{"type":"state_update","server_time_ms":1800000000150,"tick":13,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[],"scores":{},"self":{"player":null,"join_retry_after_ms":5000},"last_result":null}', State2),
+    update_world(State2),
+    tick(13), phase(waiting), round_remaining_ms(none), join_retry_after(5000),
+    \+ me(_), \+ player_info(_,_,_,_,_,_), \+ player_status(_,_),
+    \+ snake(_,_,_), \+ body(_,_,_,_), \+ food(_,_), \+ score(_,_).
+
+test(last_result_is_retained, [setup(reset_world), cleanup(reset_world)]) :-
+    parse_message('{"type":"state_update","server_time_ms":1800000000000,"tick":20,"round":{"phase":"intermission","remaining_ms":5000},"players":[],"snakes":[],"food":[],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":{"completed_at_ms":1800000000000,"ranking":[],"winners":[]}}', State),
+    update_world(State),
+    last_result(Result), get_dict(winners, Result, []).
+
+test(out_of_bounds_snapshot_is_rejected_without_erasing_current_world, [setup(reset_world), cleanup(reset_world)]) :-
+    sample_config_json(ConfigJson),
+    format(string(HelloJson), '{"type":"hello","protocol_version":1,"config":~s}', [ConfigJson]),
+    parse_message(HelloJson, Hello), update_world(Hello),
+    parse_message('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[[1,1]],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":null}', GoodState),
+    update_world(GoodState),
+    parse_message('{"type":"state_update","server_time_ms":2,"tick":2,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[[40,0]],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":null}', BadState),
+    \+ update_world(BadState),
+    tick(1), food(1, 1), \+ food(40, 0).
+
+:- end_tests(world).
+
+:- begin_tests(path_basics).
+test(no_reverse) :- legal_moves(right, Moves), \+ member(left, Moves).
+test(manhattan_distance) :- manhattan([5,5], [10,8], 8).
+test(baseline_path) :- find_path([1,1], [3,2], [[2,1],[3,1],[3,2]]).
+:- end_tests(path_basics).
+
+:- begin_tests(strategy).
+
+test(no_respawn_outside_playing, [setup(reset_world), cleanup(reset_world)]) :-
+    parse_message('{"type":"state_update","server_time_ms":1800000000000,"tick":0,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":null}', State),
+    update_world(State),
+    choose_command(State, none).
+
+test(basic_safe_move_uses_current_world, [setup(reset_world), cleanup(reset_world)]) :-
+    update_world(hello(1, _{width:40,height:30,tick_ms:150,round_ms:180000,intermission_ms:5000,spawn_wait_ms:5000,join_cooldown_ms:5000,max_players:7,max_name_length:16,min_food:5,max_queued_turns:2})),
+    parse_message('{"type":"state_update","server_time_ms":1800000000000,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"right","alive":true}],"food":[[10,5]],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    update_world(State),
+    choose_command(State, command("go right", _)).
+
+:- end_tests(strategy).

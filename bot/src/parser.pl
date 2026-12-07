@@ -3,7 +3,9 @@
 % проверяются и преобразуются в компактные Prolog-термы.
 :- module(parser, [parse_message/2]).
 
-:- use_module(library(http/json)).
+:- discontiguous parse_type/3.
+
+:- use_module(library(json)).
 :- use_module(library(lists)).
 
 parse_message(Input, Term) :-
@@ -93,3 +95,143 @@ normalize_remaining(Phase, Raw, Raw) :-
 
 normalize_optional_result(Raw, none) :- json_null(Raw), !.
 normalize_optional_result(Raw, Raw) :- is_dict(Raw).
+
+parse_type(event, Dict, event(Kind, Player, Reason)) :-
+    get_dict(kind, Dict, RawKind), text_atom(RawKind, Kind),
+    memberchk(Kind, [join, spawn, respawn, death, leave]),
+    get_dict(player, Dict, RawPlayer), text_atom(RawPlayer, Player),
+    get_dict(reason, Dict, RawReason),
+    normalize_event_reason(Kind, RawReason, Reason).
+
+normalize_event_reason(death, RawReason, Reason) :-
+    text_atom(RawReason, Reason),
+    memberchk(Reason, [wall, head_to_head, head_swap, self_body, other_body]).
+normalize_event_reason(Kind, RawReason, none) :-
+    Kind \== death, json_null(RawReason).
+
+parse_type(error, Dict, error(Code, Message, Retry, Disconnect)) :-
+    get_dict(code, Dict, RawCode), text_atom(RawCode, Code),
+    get_dict(message, Dict, RawMessage), text_string(RawMessage, Message),
+    get_dict(retry_after_ms, Dict, Retry), non_negative_integer(Retry),
+    get_dict(disconnect, Dict, RawDisconnect),
+    boolean_value(RawDisconnect, Disconnect).
+
+% Серверные информационные ответы. Бот может их не запрашивать, но парсер
+% распознаёт их, чтобы это были известные сообщения протокола, а не unknown/2.
+parse_type(players, Dict, players(Players)) :-
+    get_dict(players, Dict, RawPlayers), is_list(RawPlayers),
+    maplist(normalize_player, RawPlayers, Players).
+
+parse_type(scores, Dict, scores(Scores, Ranking)) :-
+    get_dict(scores, Dict, RawScores), normalize_scores(RawScores, Scores),
+    get_dict(ranking, Dict, RawRanking), is_list(RawRanking),
+    maplist(normalize_rank, RawRanking, Ranking).
+
+parse_type(help, Dict, help(Commands)) :-
+    get_dict(commands, Dict, RawCommands), is_list(RawCommands),
+    maplist(normalize_help_command, RawCommands, Commands).
+
+parse_type(round_result, Dict, round_result(Result)) :-
+    get_dict(result, Dict, Result), is_dict(Result),
+    get_dict(completed_at_ms, Result, CompletedAt), non_negative_integer(CompletedAt),
+    get_dict(ranking, Result, RawRanking), is_list(RawRanking),
+    maplist(normalize_rank, RawRanking, _NormalizedRanking),
+    get_dict(winners, Result, Winners), is_list(Winners),
+    maplist(text_atom, Winners, _WinnerIds).
+
+parse_type(Type, Dict, unknown(Type, Dict)) :-
+    \+ memberchk(Type, [hello, welcome, entry_result, state_update,
+                        event, error, players, scores, help, round_result]).
+
+
+% Проверки согласованности полей, прямо гарантированные протоколом v1:
+% scores содержит ровно игроков из players, а каждая опубликованная змейка
+% принадлежит одному из этих игроков.
+validate_snapshot(Players, Snakes, Food, Scores) :-
+    maplist(player_id, Players, PlayerIds),
+    maplist(snake_id, Snakes, SnakeIds),
+    maplist(score_id, Scores, ScoreIds),
+    sort(PlayerIds, UniquePlayerIds),
+    same_length(PlayerIds, UniquePlayerIds),
+    sort(ScoreIds, UniqueScoreIds),
+    UniquePlayerIds == UniqueScoreIds,
+    sort(SnakeIds, UniqueSnakeIds),
+    same_length(SnakeIds, UniqueSnakeIds),
+    maplist(member_of(PlayerIds), SnakeIds),
+    sort(Food, UniqueFood),
+    same_length(Food, UniqueFood).
+
+player_id(player(Id, _, _, _, _, _), Id).
+snake_id(snake(Id, _, _, _), Id).
+score_id(Id-_, Id).
+member_of(Items, Item) :- memberchk(Item, Items).
+
+validate_self(none, _Players).
+validate_self(Id, Players) :-
+    maplist(player_id, Players, PlayerIds),
+    memberchk(Id, PlayerIds).
+
+validate_config(Config) :-
+    is_dict(Config),
+    get_dict(width, Config, Width), positive_integer(Width),
+    get_dict(height, Config, Height), positive_integer(Height),
+    get_dict(tick_ms, Config, Tick), positive_integer(Tick),
+    get_dict(round_ms, Config, Round), positive_integer(Round),
+    get_dict(intermission_ms, Config, Intermission), non_negative_integer(Intermission),
+    get_dict(spawn_wait_ms, Config, Spawn), non_negative_integer(Spawn),
+    get_dict(join_cooldown_ms, Config, Cooldown), non_negative_integer(Cooldown),
+    get_dict(max_players, Config, MaxPlayers), positive_integer(MaxPlayers),
+    get_dict(max_name_length, Config, MaxName), positive_integer(MaxName),
+    get_dict(min_food, Config, MinFood), non_negative_integer(MinFood),
+    get_dict(max_queued_turns, Config, MaxTurns), non_negative_integer(MaxTurns).
+
+normalize_player(Data, player(Id, Name, Kind, Status, Ready, SpawnRemaining)) :-
+    is_dict(Data),
+    get_dict(id, Data, RawId), text_atom(RawId, Id),
+    get_dict(name, Data, RawName), text_atom(RawName, Name),
+    get_dict(kind, Data, RawKind), text_atom(RawKind, Kind),
+    memberchk(Kind, [human, bot]),
+    get_dict(status, Data, RawStatus), text_atom(RawStatus, Status),
+    memberchk(Status, [alive, dead, spawning, ready]),
+    get_dict(ready, Data, RawReady), boolean_value(RawReady, Ready),
+    get_dict(spawn_remaining_ms, Data, RawSpawn),
+    ( Status == spawning
+    -> non_negative_integer(RawSpawn), SpawnRemaining = RawSpawn
+    ;  json_null(RawSpawn), SpawnRemaining = none
+    ).
+
+item_to_snake(Data, snake(Id, Dir, true, Body)) :-
+    is_dict(Data),
+    get_dict(id, Data, RawId), text_atom(RawId, Id),
+    get_dict(dir, Data, RawDir), text_atom(RawDir, Dir),
+    memberchk(Dir, [up, down, left, right]),
+    get_dict(alive, Data, true),
+    get_dict(body, Data, RawBody), is_list(RawBody),
+    maplist(normalize_point, RawBody, Body),
+    length(Body, Length), Length >= 3.
+
+normalize_food(RawFood, Food) :-
+    is_list(RawFood), maplist(normalize_point, RawFood, Food).
+
+normalize_scores(RawScores, Scores) :-
+    is_dict(RawScores),
+    dict_pairs(RawScores, _, Pairs),
+    maplist(normalize_score, Pairs, Scores).
+
+normalize_score(RawId-Score, Id-Score) :-
+    text_atom(RawId, Id), non_negative_integer(Score).
+
+normalize_rank(Data, rank(Player, Name, Score, Rank)) :-
+    is_dict(Data),
+    get_dict(player, Data, RawPlayer), text_atom(RawPlayer, Player),
+    get_dict(name, Data, RawName), text_atom(RawName, Name),
+    get_dict(score, Data, Score), non_negative_integer(Score),
+    get_dict(rank, Data, Rank), positive_integer(Rank).
+
+normalize_help_command(Data, help_command(Command, Description)) :-
+    is_dict(Data),
+    get_dict(command, Data, RawCommand), text_atom(RawCommand, Command),
+    get_dict(description, Data, RawDescription), text_atom(RawDescription, Description).
+
+normalize_point([X, Y], [X, Y]) :-
+    non_negative_integer(X), non_negative_integer(Y).

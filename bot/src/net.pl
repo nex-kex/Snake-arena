@@ -7,7 +7,7 @@
 ]).
 
 :- use_module(library(socket)).
-:- use_module(library(http/json)).
+:- use_module(library(json)).
 :- use_module(library(readutil)).
 
 :- dynamic connection/3.

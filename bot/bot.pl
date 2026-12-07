@@ -1,4 +1,6 @@
 % Точка входа Prolog-бота. Запуск из каталога bot/: swipl bot.pl
+:- discontiguous handle_term/1.
+
 :- use_module(src/net).
 :- use_module(src/parser).
 :- use_module(src/world).
