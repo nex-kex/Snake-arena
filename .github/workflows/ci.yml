@@ -1,5 +1,5 @@
 name: ci
-on: [push, pull_request]
+on: [ push, pull_request ]
 jobs:
   server:
     runs-on: ubuntu-latest
@@ -21,6 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y swi-prolog
-      - run: sudo apt-get install -y swi-prolog-nox swi-prolog-core-packages
+      - name: Install recent SWI-Prolog (library(json) needs 9.3+)
+        run: |
+          sudo apt-add-repository -y ppa:swi-prolog/stable
+          sudo apt-get update
+          sudo apt-get install -y swi-prolog
+          swipl --version
       - run: cd bot && swipl -g run_tests -t halt test/all.pl

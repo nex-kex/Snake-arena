@@ -7,7 +7,11 @@
 ]).
 
 :- use_module(library(socket)).
+:- if(exists_source(library(json))).
 :- use_module(library(json)).
+:- else.
+:- use_module(library(http/json)).
+:- endif.
 :- use_module(library(readutil)).
 
 :- dynamic connection/3.

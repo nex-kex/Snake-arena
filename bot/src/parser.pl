@@ -5,7 +5,11 @@
 
 :- discontiguous parse_type/3.
 
+:- if(exists_source(library(json))).
 :- use_module(library(json)).
+:- else.
+:- use_module(library(http/json)).
+:- endif.
 :- use_module(library(lists)).
 
 parse_message(Input, Term) :-
