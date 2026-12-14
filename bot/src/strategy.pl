@@ -94,3 +94,57 @@ path_blocked_cells(MyId, Occupied, Blocked) :-
           next_cell(EX,EY,Direction,NX,NY),
           world:size(W,H), NX >= 0, NX < W, NY >= 0, NY < H
         ), Threats0),
+    sort(Threats0, Threats),
+    ord_union(Occupied, Threats, Blocked).
+
+safe_first_step([X,Y], Direction) :-
+    world:size(Width, Height),
+    X >= 0, X < Width, Y >= 0, Y < Height,
+    world:me(MyId),
+    blocked_cells(MyId, Occupied),
+    \+ ord_memberchk([X,Y], Occupied),
+    \+ enemy_can_enter(MyId, X, Y),
+    Direction \= none.
+
+enemy_can_enter(MyId, X, Y) :-
+    world:snake(EnemyId, EnemyDirection, true),
+    EnemyId \== MyId,
+    world:body(EnemyId, 0, EX, EY),
+    astar:legal_moves(EnemyDirection, Directions),
+    member(Direction, Directions),
+    next_cell(EX, EY, Direction, X, Y).
+
+fallback_direction(MyId, [X,Y], CurrentDirection, _Blocked,
+                    Width, Height, BestDirection) :-
+    astar:legal_moves(CurrentDirection, Directions),
+    findall(Score-Direction,
+        ( member(Direction, Directions),
+          next_cell(X,Y,Direction,NX,NY),
+          safe_first_step([NX,NY], Direction),
+          blocked_after_step(MyId, NX, NY, Occupied),
+          astar:reachable_area([NX,NY], Occupied, Width, Height, Area),
+          nearest_food_distance(NX,NY,FoodDistance),
+          ( Direction == CurrentDirection -> TurnPenalty = 0 ; TurnPenalty = 1 ),
+          Score is -Area * 1000 + FoodDistance * 10 + TurnPenalty
+        ), Candidates),
+    Candidates \= [],
+    keysort(Candidates, [_-BestDirection|_]).
+
+blocked_after_step(MyId, NX, NY, Occupied) :-
+    blocked_cells(MyId, Raw),
+    sort([[NX,NY]|Raw], Occupied).
+
+nearest_food_distance(X,Y,Distance) :-
+    findall(D,
+        ( world:food(FX,FY), astar:manhattan([X,Y],[FX,FY],D) ), Distances),
+    ( Distances == [] -> Distance = 1000 ; min_list(Distances, Distance) ).
+
+next_cell(X,Y,up,X,NY) :- NY is Y-1.
+next_cell(X,Y,down,X,NY) :- NY is Y+1.
+next_cell(X,Y,left,NX,Y) :- NX is X-1.
+next_cell(X,Y,right,NX,Y) :- NX is X+1.
+
+direction_text(up, "go up").
+direction_text(down, "go down").
+direction_text(left, "go left").
+direction_text(right, "go right").
