@@ -14,6 +14,7 @@ server_port(9090).
 
 :- dynamic last_decision_tick/1.
 :- dynamic join_pending/0.
+:- dynamic server_alive_confirmed/0.
 
 main :-
     format("Snake Arena Prolog bot~n"),
@@ -29,6 +30,7 @@ run_bot(Host, Port) :-
 bot_session :-
     retractall(last_decision_tick(_)),
     retractall(join_pending),
+    retractall(server_alive_confirmed),
     strategy:reset_strategy,
     world:reset_world,
     receive_required(Hello),
@@ -83,79 +85,12 @@ handle_term(welcome(Version, Id, Width, Height)) :-
     ).
 handle_term(entry_result(Player, Status, Remaining)) :-
     !,
-    ( memberchk(Status, [alive, spawning, ready]) -> strategy:reset_strategy ; true ),
+    ( Status == alive
+    -> retractall(server_alive_confirmed),
+       assertz(server_alive_confirmed),
+       strategy:reset_strategy
+    ;  memberchk(Status, [spawning, ready])
+    -> strategy:reset_strategy
+    ;  true
+    ),
     format("Entry result for ~w: ~w (spawn remaining: ~w ms)~n",
-           [Player, Status, Remaining]).
-handle_term(Term) :-
-    Term = state_update(_ServerTime, Tick, Phase, _Remaining,
-                        _Players, _Snakes, _Food, _Scores, _Self, _Retry, _LastResult),
-    !,
-    ( world:update_world(Term)
-    -> maybe_send_decision(Tick, Phase, Term)
-    ;  format("Warning: rejected an inconsistent world snapshot.~n")
-    ).
-handle_term(event(death, Player, Reason)) :-
-    !,
-    strategy:reset_strategy,
-    format("Player ~w died: ~w~n", [Player, Reason]).
-handle_term(event(Kind, Player, Reason)) :-
-    !,
-    format("Event ~w for ~w: ~w~n", [Kind, Player, Reason]).
-handle_term(round_result(_Result)) :-
-    !,
-    strategy:reset_strategy,
-    format("Round finished; final result received.~n").
-handle_term(players(Players)) :-
-    !,
-    length(Players, Count), format("Players response: ~w participant(s).~n", [Count]).
-handle_term(scores(Scores, Ranking)) :-
-    !,
-    length(Scores, Count), length(Ranking, Ranked),
-    format("Scores response: ~w score(s), ~w ranking row(s).~n", [Count, Ranked]).
-handle_term(help(Commands)) :-
-    !,
-    length(Commands, Count), format("Help response: ~w command(s).~n", [Count]).
-handle_term(error(Code, Message, Retry, Disconnect)) :-
-    !,
-    strategy:notify_error(Code),
-    ( world:me(_) -> true ; retractall(join_pending) ),
-    format("Server error ~w: ~s (retry ~w ms, disconnect=~w)~n",
-           [Code, Message, Retry, Disconnect]).
-handle_term(unknown(Type, _Dict)) :-
-    !,
-    format("Ignoring unknown server message type: ~w~n", [Type]).
-
-% Игровые повороты отправляются не более одного раза на tick. Запрос
-% возрождения отдельно ограничен флагом strategy:respawn_pending/0,
-% потому что в intermission игровой tick не меняется.
-maybe_send_decision(_Tick, _Phase, _Term) :-
-    \+ world:me(_),
-    world:join_retry_after(0),
-    \+ join_pending,
-    !, send_join.
-maybe_send_decision(_Tick, Phase, Term) :-
-    world:me(Id), world:player_status(Id, dead),
-    memberchk(Phase, [playing, intermission]),
-    strategy:choose_command(Term, command(Text, Reason)),
-    !,
-    send_command(Text, Reason).
-maybe_send_decision(Tick, playing, Term) :-
-    world:me(Id), world:player_status(Id, alive),
-    \+ last_decision_tick(Tick),
-    strategy:choose_command(Term, command(Text, Reason)),
-    !,
-    send_command(Text, Reason),
-    retractall(last_decision_tick(_)),
-    assertz(last_decision_tick(Tick)).
-maybe_send_decision(_Tick, _Phase, _Term).
-
-send_command(Text, Reason) :-
-    net:send_line(_{type:command, text:Text, reason:Reason}),
-    format("Command: ~s (~s)~n", [Text, Reason]).
-
-
-send_join :-
-    bot_name(Name),
-    net:send_line(_{type:join, name:Name, kind:bot}),
-    retractall(join_pending), assertz(join_pending),
-    format("Join request sent as ~s.~n", [Name]).
