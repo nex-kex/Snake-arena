@@ -89,6 +89,13 @@ test(reject_short_snake_body) :-
 test(reject_score_player_id_mismatch) :-
     \+ catch(parse_message('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"waiting","remaining_ms":null},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"dead","ready":false,"spawn_remaining_ms":null}],"snakes":[],"food":[],"scores":{},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', _), _, fail).
 
+
+test(reject_alive_player_without_snake) :-
+    \+ catch(parse_message('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":1000},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[],"food":[],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', _), _, fail).
+
+test(reject_direction_inconsistent_with_body) :-
+    \+ catch(parse_message('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":1000},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"left","alive":true}],"food":[],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', _), _, fail).
+
 :- end_tests(parser).
 
 :- begin_tests(world).
@@ -143,20 +150,59 @@ test(out_of_bounds_snapshot_is_rejected_without_erasing_current_world, [setup(re
 :- begin_tests(path_basics).
 test(no_reverse) :- legal_moves(right, Moves), \+ member(left, Moves).
 test(manhattan_distance) :- manhattan([5,5], [10,8], 8).
-test(baseline_path) :- find_path([1,1], [3,2], [[2,1],[3,1],[3,2]]).
+test(direct_path) :-
+    find_path([1,1], right, [3,1], [], 5, 5, [[2,1],[3,1]]).
+test(avoids_obstacle) :-
+    find_path([0,0], right, [2,0], [[1,0]], 4, 3,
+              [[0,1],[1,1],[2,1],[2,0]]).
+test(no_path_when_goal_blocked, [fail]) :-
+    find_path([0,0], right, [1,0], [[1,0]], 3, 3, _).
+test(multiple_goals_choose_nearest) :-
+    find_path_to_any([1,1], right, [[4,4],[3,1]], [], 6, 6,
+                     [[2,1],[3,1]]).
+test(reachable_area) :-
+    reachable_area([1,1], [[0,0],[0,1],[0,2],[1,0],[1,2],[2,0],[2,1],[2,2]],
+                   3, 3, 1).
 :- end_tests(path_basics).
+
+load_strategy_state(Json, State) :-
+    update_world(hello(1, _{width:40,height:30,tick_ms:150,round_ms:180000,
+        intermission_ms:5000,spawn_wait_ms:5000,join_cooldown_ms:5000,
+        max_players:7,max_name_length:16,min_food:5,max_queued_turns:2})),
+    parse_message(Json, State),
+    update_world(State).
 
 :- begin_tests(strategy).
 
-test(no_respawn_outside_playing, [setup(reset_world), cleanup(reset_world)]) :-
-    parse_message('{"type":"state_update","server_time_ms":1800000000000,"tick":0,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":null}', State),
+test(no_action_before_playing, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    parse_message('{"type":"state_update","server_time_ms":1,"tick":0,"round":{"phase":"waiting","remaining_ms":null},"players":[],"snakes":[],"food":[],"scores":{},"self":{"player":null,"join_retry_after_ms":0},"last_result":null}', State),
     update_world(State),
     choose_command(State, none).
 
-test(basic_safe_move_uses_current_world, [setup(reset_world), cleanup(reset_world)]) :-
-    update_world(hello(1, _{width:40,height:30,tick_ms:150,round_ms:180000,intermission_ms:5000,spawn_wait_ms:5000,join_cooldown_ms:5000,max_players:7,max_name_length:16,min_food:5,max_queued_turns:2})),
-    parse_message('{"type":"state_update","server_time_ms":1800000000000,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"right","alive":true}],"food":[[10,5]],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
-    update_world(State),
-    choose_command(State, command("go right", _)).
+test(astar_turns_towards_food, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"right","alive":true}],"food":[[5,2]],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    choose_command(State, command("go up", "A* route to food")).
+
+test(astar_routes_around_another_snake, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null},{"id":"p2","name":"Other","kind":"human","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"right","alive":true},{"id":"p2","body":[[6,5],[6,4],[6,3]],"dir":"down","alive":true}],"food":[[8,5]],"scores":{"p1":0,"p2":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    choose_command(State, command(Text, _)),
+    memberchk(Text, ["go up", "go down"]).
+
+test(alive_and_food_straight_ahead_needs_no_turn, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"alive","ready":false,"spawn_remaining_ms":null}],"snakes":[{"id":"p1","body":[[5,5],[4,5],[3,5]],"dir":"right","alive":true}],"food":[[8,5]],"scores":{"p1":0},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    choose_command(State, none).
+
+test(automatic_respawn_after_death, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"dead","ready":false,"spawn_remaining_ms":null}],"snakes":[],"food":[],"scores":{"p1":3},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    choose_command(State, command("respawn", "automatic respawn after death")),
+    choose_command(State, none).
+
+test(dead_player_confirms_next_round, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":10,"round":{"phase":"intermission","remaining_ms":4000},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"dead","ready":false,"spawn_remaining_ms":null}],"snakes":[],"food":[],"scores":{"p1":3},"self":{"player":"p1","join_retry_after_ms":0},"last_result":null}', State),
+    choose_command(State, command("respawn", "ready for the next round")).
+
+test(no_respawn_during_join_cooldown, [setup((reset_world,reset_strategy)), cleanup((reset_world,reset_strategy))]) :-
+    load_strategy_state('{"type":"state_update","server_time_ms":1,"tick":1,"round":{"phase":"playing","remaining_ms":179850},"players":[{"id":"p1","name":"Bot","kind":"bot","status":"dead","ready":false,"spawn_remaining_ms":null}],"snakes":[],"food":[],"scores":{"p1":3},"self":{"player":"p1","join_retry_after_ms":2000},"last_result":null}', State),
+    choose_command(State, none).
 
 :- end_tests(strategy).

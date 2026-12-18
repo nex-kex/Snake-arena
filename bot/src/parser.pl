@@ -3,13 +3,8 @@
 % проверяются и преобразуются в компактные Prolog-термы.
 :- module(parser, [parse_message/2]).
 
-:- discontiguous parse_type/3.
-
-:- if(exists_source(library(json))).
-:- use_module(library(json)).
-:- else.
 :- use_module(library(http/json)).
-:- endif.
+:- discontiguous parse_type/3.
 :- use_module(library(lists)).
 
 parse_message(Input, Term) :-
@@ -162,8 +157,44 @@ validate_snapshot(Players, Snakes, Food, Scores) :-
     sort(SnakeIds, UniqueSnakeIds),
     same_length(SnakeIds, UniqueSnakeIds),
     maplist(member_of(PlayerIds), SnakeIds),
+    maplist(snake_player_is_alive(Players), Snakes),
+    maplist(player_snake_consistent(UniqueSnakeIds), Players),
+    maplist(snake_geometry_valid, Snakes),
+    findall(Point, (member(snake(_,_,_,Body), Snakes), member(Point, Body)), BodyCells),
+    sort(BodyCells, UniqueBodyCells),
+    same_length(BodyCells, UniqueBodyCells),
     sort(Food, UniqueFood),
-    same_length(Food, UniqueFood).
+    same_length(Food, UniqueFood),
+    maplist(not_in(UniqueBodyCells), Food).
+
+snake_player_is_alive(Players, snake(Id,_,_,_)) :-
+    memberchk(player(Id,_,_,alive,_,_), Players).
+
+player_snake_consistent(SnakeIds, player(Id,_,_,Status,_,_)) :-
+    ( Status == alive -> memberchk(Id, SnakeIds)
+    ; \+ memberchk(Id, SnakeIds)
+    ).
+
+snake_geometry_valid(snake(_Id, Direction, _Alive, [Head,Neck|Rest])) :-
+    manhattan_point(Head, Neck, 1),
+    body_is_contiguous([Neck|Rest]),
+    direction_from_neck(Neck, Head, Direction).
+
+body_is_contiguous([]).
+body_is_contiguous([_]).
+body_is_contiguous([A,B|Rest]) :-
+    manhattan_point(A, B, 1),
+    body_is_contiguous([B|Rest]).
+
+manhattan_point([X1,Y1], [X2,Y2], D) :-
+    D is abs(X1-X2) + abs(Y1-Y2).
+
+direction_from_neck([NX,NY], [X,Y], right) :- X =:= NX+1, Y =:= NY.
+direction_from_neck([NX,NY], [X,Y], left) :- X =:= NX-1, Y =:= NY.
+direction_from_neck([NX,NY], [X,Y], down) :- X =:= NX, Y =:= NY+1.
+direction_from_neck([NX,NY], [X,Y], up) :- X =:= NX, Y =:= NY-1.
+
+not_in(Items, Item) :- \+ memberchk(Item, Items).
 
 player_id(player(Id, _, _, _, _, _), Id).
 snake_id(snake(Id, _, _, _), Id).
