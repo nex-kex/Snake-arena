@@ -5,11 +5,18 @@
 :- use_module(world).
 :- use_module(astar).
 
-% Никаких игровых команд вне playing или без подтверждённой живой змейки.
+% В перерыве та же команда подтверждает участие в следующем раунде.
+choose_command(_World, command("respawn", "rejoin after death")) :-
+    world:me(Id),
+    world:player_status(Id, dead),
+    world:phase(Phase),
+    memberchk(Phase, [playing, intermission]),
+    world:join_retry_after(0), !.
+
+% Ходы доступны только живой змейке в активном раунде.
 choose_command(_World, none) :-
     ( \+ world:phase(playing)
-    ; \+ world:me(Id)
-    ; \+ world:snake(Id, _, true)
+    ; \+ (world:me(Id), world:snake(Id, _, true))
     ), !.
 
 choose_command(_World, command(Text, Reason)) :-

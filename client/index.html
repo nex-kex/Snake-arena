@@ -7,10 +7,135 @@
   </head>
   <body>
     <div id="app">
-      <!-- TODO(У2): canvas поля, панель счёта, список игроков, лог, консоль -->
-      <canvas id="field"></canvas>
-      <aside id="sidebar"></aside>
-      <footer id="console"></footer>
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-title">SNAKE ARENA</span>
+          <span id="conn-badge" class="badge badge-warn">Подключение…</span>
+          <span id="phase-badge" class="badge">waiting</span>
+          <span id="timer-badge" class="badge">—</span>
+        </div>
+        <div class="header-stats">
+          <span id="self-stats">Ваш счёт: <strong>0</strong> · Длина <strong>0</strong></span>
+          <button id="leave-btn" class="btn btn-ghost" type="button" disabled>Выйти из раунда</button>
+        </div>
+      </header>
+
+      <main class="layout">
+        <section class="arena-column">
+          <div class="arena-frame">
+            <canvas id="field" width="800" height="600"></canvas>
+
+            <!-- Модал входа / подключения -->
+            <div id="join-overlay" class="overlay">
+              <form id="join-form" class="card overlay-card">
+                <h2>Вход на арену</h2>
+                <p class="muted">Имя: 1–16 латинских букв (A–Z, a–z), регистр учитывается.</p>
+                <label class="field-label" for="player-name">Имя игрока</label>
+                <input
+                  id="player-name"
+                  name="name"
+                  type="text"
+                  maxlength="16"
+                  pattern="[A-Za-z]{1,16}"
+                  placeholder="Alice"
+                  autocomplete="off"
+                  required
+                />
+                <label class="field-label" for="player-kind">Роль</label>
+                <select id="player-kind" name="kind">
+                  <option value="human" selected>human</option>
+                  <option value="bot">bot</option>
+                </select>
+                <div id="join-error" class="error-text" role="alert"></div>
+                <button id="join-submit" class="btn btn-primary" type="submit">Войти в раунд</button>
+              </form>
+            </div>
+
+            <!-- Оверлей ожидания спавна -->
+            <div id="spawn-overlay" class="overlay hidden">
+              <div class="card overlay-card">
+                <h2>Поиск места на арене…</h2>
+                <p id="spawn-timer" class="muted">Осталось: 5.0 с</p>
+              </div>
+            </div>
+
+            <!-- Оверлей смерти -->
+            <div id="death-overlay" class="overlay hidden">
+              <div class="card overlay-card">
+                <h2>Вы погибли</h2>
+                <p id="death-reason" class="muted">Причина: —</p>
+                <p id="death-stats">Счёт: 0 · Лучший: 0</p>
+                <button id="respawn-btn" class="btn btn-primary" type="button">Enter — возродиться</button>
+                <div id="death-error" class="error-text"></div>
+              </div>
+            </div>
+
+            <!-- Оверлей перерыва (intermission) -->
+            <div id="intermission-overlay" class="overlay hidden">
+              <div class="card overlay-card">
+                <h2>Перерыв между раундами</h2>
+                <p id="intermission-timer" class="muted">Следующий раунд через 5.0 с</p>
+                <div id="round-ranking" class="ranking-list"></div>
+                <button id="ready-btn" class="btn btn-primary hidden" type="button">Подтвердить участие</button>
+              </div>
+            </div>
+
+            <!-- Критическая ошибка совместимости / отключения -->
+            <div id="fatal-overlay" class="overlay hidden">
+              <div class="card overlay-card">
+                <h2>Соединение остановлено</h2>
+                <p id="fatal-message" class="error-text"></p>
+                <button id="reconnect-btn" class="btn btn-primary" type="button">Переподключиться</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Мобильное управление -->
+          <div class="mobile-controls">
+            <div id="swipe-pad" class="swipe-pad">СВАЙП ПО ПОЛЮ — СМЕНА КУРСА</div>
+            <div class="dpad">
+              <button class="dpad-btn up" data-cmd="go up" type="button">▲</button>
+              <button class="dpad-btn left" data-cmd="go left" type="button">◀</button>
+              <button id="cursor-toggle-btn" class="dpad-btn center" type="button">КУРС</button>
+              <button class="dpad-btn right" data-cmd="go right" type="button">▶</button>
+              <button class="dpad-btn down" data-cmd="go down" type="button">▼</button>
+            </div>
+          </div>
+
+          <footer id="console" class="console-bar">
+            <span class="console-prefix">&gt;</span>
+            <input
+              id="console-input"
+              type="text"
+              placeholder="введите команду (например: покажи счёт, help, возродиться)..."
+              autocomplete="off"
+            />
+            <span class="console-hint">Enter — отправить · Esc — к игре</span>
+          </footer>
+        </section>
+
+        <aside id="sidebar" class="sidebar">
+          <section class="card">
+            <h3>Игроки · Счёт</h3>
+            <ul id="players-list" class="players-list"></ul>
+          </section>
+
+          <section class="card">
+            <h3>Лог событий</h3>
+            <ul id="event-log" class="event-log"></ul>
+          </section>
+
+          <section class="card">
+            <h3>Управление</h3>
+            <div class="controls-legend">
+              <div><kbd>↑</kbd> <kbd>↓</kbd> <kbd>←</kbd> <kbd>→</kbd> / <kbd>WASD</kbd> — курс</div>
+              <div><kbd>Q</kbd> / <kbd>E</kbd> — налево / направо</div>
+              <div><kbd>Мышь</kbd> — удержание к курсору</div>
+              <div><kbd>/</kbd> — текстовая консоль</div>
+            </div>
+          </section>
+        </aside>
+      </main>
     </div>
     <script type="module" src="/src/main.ts"></script>
   </body>

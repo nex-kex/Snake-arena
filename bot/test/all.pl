@@ -75,4 +75,25 @@ test(no_respawn_outside_playing, [setup(reset_world), cleanup(reset_world)]) :-
     update_world(State),
     choose_command(State, none).
 
+test(respawn_after_death, [setup(reset_world), cleanup(reset_world),
+                           forall(member(Phase, [playing, intermission]))]) :-
+    State = state_update(10, Phase, 3000,
+                         [player(p1, 'SnakeBot', bot, dead, false, none)],
+                         [], [], [], p1, 0, null),
+    update_world(State),
+    choose_command(State, Decision),
+    assertion(Decision = command("respawn", _)).
+
+test(no_respawn_while_waiting_for_entry, [setup(reset_world), cleanup(reset_world),
+                                         forall(member([Phase, Status, Retry],
+                                                       [[playing, spawning, 0],
+                                                        [playing, dead, 150],
+                                                        [intermission, ready, 0]]))]) :-
+    State = state_update(10, Phase, 3000,
+                         [player(p1, 'SnakeBot', bot, Status, false, none)],
+                         [], [], [], p1, Retry, null),
+    update_world(State),
+    choose_command(State, Decision),
+    assertion(Decision == none).
+
 :- end_tests(strategy).

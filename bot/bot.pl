@@ -1,24 +1,32 @@
-% Точка входа Prolog-бота. Запуск из каталога bot/: swipl bot.pl
+% Точка входа Prolog-бота. Запуск из каталога bot/: swipl bot.pl -- [Имя]
 :- use_module(src/net).
 :- use_module(src/parser).
 :- use_module(src/world).
 :- use_module(src/strategy).
 :- initialization(main, main).
 
+% Пока сервер обрабатывает respawn, могут приходить снимки со статусом dead.
+:- dynamic respawn_pending/0.
+
 protocol_version(1).
-bot_name("SnakeBot").
+bot_name([], "SnakeBot").
+bot_name([NameArg], Name) :- atom_string(NameArg, Name).
 
 main :-
+    current_prolog_flag(argv, Args),
+    ( bot_name(Args, Name) -> true
+    ; format(user_error, "Usage: swipl bot.pl -- [Name]~n", []), halt(2) ),
     format("Snake Arena Prolog bot~nConnecting to localhost:9090...~n"),
-    catch(run_bot, Error,
+    catch(run_bot(Name), Error,
           (print_message(error, Error), net:disconnect, halt(1))).
 
-run_bot :-
-    setup_call_cleanup(net:connect(localhost, 9090), bot_session, net:disconnect).
+run_bot(Name) :-
+    setup_call_cleanup(net:connect(localhost, 9090), bot_session(Name), net:disconnect).
 
 % По контракту сервер сначала присылает hello и полный начальный снимок.
 % Только после них клиент отправляет join.
-bot_session :-
+bot_session(Name) :-
+    retractall(respawn_pending),
     world:reset_world,
     receive_required(Hello),
     ( Hello = hello(Version, _Config) -> true
@@ -32,7 +40,6 @@ bot_session :-
     world:update_world(InitialState),
     ( Self == none -> true
     ; format("Unexpected pre-join identity: ~w~n", [Self]) ),
-    bot_name(Name),
     net:send_line(_{type:join, name:Name, kind:bot}),
     format("Join request sent as ~s.~n", [Name]),
     message_loop.
@@ -62,19 +69,26 @@ handle_term(welcome(Version, Id, Width, Height)) :-
     world:update_world(welcome(Version, Id, Width, Height)),
     format("Joined as ~w; field: ~wx~w~n", [Id, Width, Height]).
 handle_term(entry_result(Player, Status, Remaining)) :-
-    !, format("Entry result for ~w: ~w (~w)~n", [Player, Status, Remaining]).
+    !, retractall(respawn_pending),
+    format("Entry result for ~w: ~w (~w)~n", [Player, Status, Remaining]).
 handle_term(Term) :-
     Term = state_update(Tick, Phase, _Remaining, _Players, _Snakes, _Food, _Scores, _Self, _Retry, _LastResult),
     !, world:update_world(Term),
-    ( strategy:choose_command(Term, Decision),
+    ( \+ respawn_pending,
+      strategy:choose_command(Term, Decision),
       Decision = command(Text, Reason)
-    -> format("tick ~w [~w]: ~s (~s)~n", [Tick, Phase, Text, Reason]),
+    -> ( Text == "respawn" -> assertz(respawn_pending) ; true ),
+       format("tick ~w [~w]: ~s (~s)~n", [Tick, Phase, Text, Reason]),
        net:send_line(_{type:command, text:Text, reason:Reason})
     ; true ).
 handle_term(event(death, Player, Reason)) :-
     !, format("Player ~w died: ~w~n", [Player, Reason]).
 handle_term(event(_Kind, _Player, _Reason)) :- !.
 handle_term(error(Code, Message, Retry, Disconnect)) :-
-    !, format("Server error ~w: ~s (retry ~w ms, disconnect=~w)~n",
+    !,
+    ( memberchk(Code, [join_cooldown, already_alive, already_pending, phase_expired, not_joined])
+    -> retractall(respawn_pending)
+    ; true ),
+    format("Server error ~w: ~s (retry ~w ms, disconnect=~w)~n",
               [Code, Message, Retry, Disconnect]).
 handle_term(unknown(Type, _Dict)) :- !, format("Ignoring unknown server message type: ~w~n", [Type]).
