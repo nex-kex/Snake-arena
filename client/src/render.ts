@@ -1,4 +1,4 @@
-import type { GameState, Point, Snake } from "./types";
+import type { GameState, Snake } from "./types";
 
 const PALETTE = [
   "#22d3ee",
@@ -73,7 +73,9 @@ export function renderArena(
     const playerInfo = state.players.find((p) => p.id === snake.id);
     const isBot = playerInfo?.kind === "bot";
 
-    snake.body.forEach((pt: Point, idx: number) => {
+    // При интерполяции сегменты могут пересекаться. Рисуем голову поверх тела.
+    for (let idx = snake.body.length - 1; idx >= 0; idx--) {
+      const pt = snake.body[idx];
       const prevPt = prev?.body[idx] ?? prev?.body[prev.body.length - 1] ?? pt;
       const ix = lerp(prevPt[0], pt[0], alpha);
       const iy = lerp(prevPt[1], pt[1], alpha);
@@ -93,7 +95,7 @@ export function renderArena(
       if (idx === 0) {
         drawHeadDetails(ctx, ix * cellW, iy * cellH, cellW, cellH, snake, isBot);
       }
-    });
+    }
   }
 }
 
@@ -107,23 +109,39 @@ function drawHeadDetails(
   isBot: boolean,
 ): void {
   ctx.fillStyle = "#ffffff";
-  const r = Math.max(2, Math.min(cellW, cellH) * 0.13);
+  const cellSize = Math.min(cellW, cellH);
+  const r = Math.max(2, cellSize * (isBot ? 0.1 : 0.13));
   const offsets: Record<Snake["dir"], [[number, number], [number, number]]> = {
     right: [[0.68, 0.3], [0.68, 0.7]],
     left: [[0.32, 0.3], [0.32, 0.7]],
     up: [[0.3, 0.32], [0.7, 0.32]],
     down: [[0.3, 0.68], [0.7, 0.68]],
   };
-  for (const [ox, oy] of offsets[snake.dir]) {
+  const eyes = offsets[snake.dir];
+  for (const [ox, oy] of eyes) {
     ctx.beginPath();
     ctx.arc(x + ox * cellW, y + oy * cellH, r, 0, Math.PI * 2);
     ctx.fill();
   }
 
   if (isBot) {
+    // Размещаем метку напротив глаз, внутри головы даже у края поля.
+    const [[firstX, firstY], [secondX, secondY]] = eyes;
+    const badgeX = x + (1 - (firstX + secondX) / 2) * cellW;
+    const badgeY = y + (1 - (firstY + secondY) / 2) * cellH;
+    const size = cellSize * 0.48;
+
+    ctx.save();
     ctx.fillStyle = "#091020";
-    ctx.font = `bold ${Math.max(9, Math.floor(cellH * 0.45))}px sans-serif`;
+    ctx.beginPath();
+    ctx.roundRect(badgeX - size / 2, badgeY - size / 2, size, size, size * 0.24);
+    ctx.fill();
+
+    ctx.fillStyle = "#ffffff";
+    ctx.font = `bold ${cellSize * 0.53}px sans-serif`;
     ctx.textAlign = "center";
-    ctx.fillText("B", x + cellW * 0.5, y - 3);
+    ctx.textBaseline = "middle";
+    ctx.fillText("B", badgeX, badgeY);
+    ctx.restore();
   }
 }
