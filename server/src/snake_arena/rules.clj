@@ -1,7 +1,8 @@
 (ns snake-arena.rules
   "Чистые функции правил игры. Никаких ref/IO. См. docs/game-rules.md"
   (:require [clojure.set :as set]
-            [snake-arena.config :as config]))
+            [snake-arena.config :as config])
+  (:import [java.util ArrayList Collections Random]))
 
 (defn occupied-cells [world]
   (into #{} (mapcat :body) (vals (:snakes world))))
@@ -21,14 +22,24 @@
          :dir :right :queue [] :growth 0}))))
 
 (defn replenish-food
-  "Дополняет еду до min-food свободными клетками в порядке (x,y)."
+  "Дополняет еду до min-food случайными свободными клетками.
+  Выбор из одного и того же мира воспроизводится при повторе транзакции."
   [world]
   (let [{:keys [width height min-food]} (:config world)
-        blocked (set/union (occupied-cells world) (:food world))
-        needed (max 0 (- min-food (count (:food world))))]
-    (update world :food into
-            (take needed (for [x (range width) y (range height)
-                               :when (not (blocked [x y]))] [x y])))))
+        needed (- min-food (count (:food world)))]
+    (if (pos? needed)
+      (let [blocked (set/union (occupied-cells world) (:food world))
+            free-cells (ArrayList. (vec (for [x (range width) y (range height)
+                                             :when (not (blocked [x y]))]
+                                         [x y])))]
+        (if (.isEmpty free-cells)
+          world
+          (let [random (Random. (long (get world :food-seed 0)))]
+            (Collections/shuffle free-cells random)
+            (-> world
+                (update :food into (take needed free-cells))
+                (assoc :food-seed (.nextLong random))))))
+      world)))
 
 (defn body-direction
   "Направление от шеи к голове для сохранённого прямого сегмента."

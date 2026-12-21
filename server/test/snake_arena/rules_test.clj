@@ -27,6 +27,17 @@
     (is (contains? food [4 4]))
     (is (= food (:food (rules/replenish-food (assoc world :food food)))))))
 
+(deftest food-sampling-reproduces-retries-and-advances-between-refills
+  (let [world (state/initial-world)
+        first-fill (rules/replenish-food world)
+        second-fill (rules/replenish-food (assoc first-fill :food #{}))]
+    (is (= first-fill (rules/replenish-food world)))
+    (is (= first-fill (rules/replenish-food first-fill)))
+    (is (= 5 (count (:food first-fill)) (count (:food second-fill))))
+    (is (not= (:food first-fill) (:food second-fill)))
+    (is (not= (:food first-fill)
+              (:food (rules/replenish-food (assoc world :food-seed 1)))))))
+
 (deftest direction-pairs-and-relative-turns
   (let [opposites {:up :down :right :left :down :up :left :right}]
     (doseq [a [:up :right :down :left] b [:up :right :down :left]]

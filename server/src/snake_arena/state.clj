@@ -3,7 +3,8 @@
   (:require [snake-arena.config :as config]
             [snake-arena.admission :as admission]
             [snake-arena.commands :as commands]
-            [snake-arena.tick :as tick]))
+            [snake-arena.tick :as tick])
+  (:import [java.util Random]))
 
 (defn initial-world
   "Начальное состояние по docs/state-model.md. Еда появится при старте раунда."
@@ -30,9 +31,11 @@
    :entries {}
    :spawn-claims {}
    :food #{}
+   :food-seed 0
    :last-result nil})
 
-(defonce ^:private world (ref (initial-world)))
+(defonce ^:private world
+  (ref (assoc (initial-world) :food-seed (.nextLong (Random.)))))
 
 (defn snapshot
   "Один согласованный неизменяемый снимок внутреннего мира, не JSON протокола.

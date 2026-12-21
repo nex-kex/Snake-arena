@@ -20,7 +20,7 @@
                   :next-entry-order 1
                   :round {:number 0 :phase :waiting :deadline-ms nil}
                   :connections {} :players {} :snakes {}
-                  :entries {} :spawn-claims {} :food #{} :last-result nil}]
+                  :entries {} :spawn-claims {} :food #{} :food-seed 0 :last-result nil}]
     (is (= expected (state/initial-world)))
     (is (= expected (state/snapshot)))))
 
